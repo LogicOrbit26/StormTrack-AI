@@ -45,11 +45,18 @@ import math
 import random
 import zlib
 from datetime import datetime, timedelta, timezone
+import os
+import sys
+import threading
 from enum import Enum
 from io import BytesIO
+from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from fpdf import FPDF
@@ -397,36 +404,96 @@ def list_storms():
     return {"count": len(STORMS), "storms": list(STORMS.values())}
 
 
-# =============================================================================
-# 2) POST /predict-image  (placeholder model, easy to swap for PyTorch)
-# =============================================================================
-# ---- HOW TO PLUG IN YOUR OWN PyTorch MODEL LATER ----------------------------
-# 1. pip install torch torchvision
-# 2. Replace the body of `run_model_inference` with something like:
-#
-#       import torch, torchvision.transforms as T
-#       _MODEL = torch.load("models/cyclone_resnet.pth", map_location="cpu")
-#       _MODEL.eval()
-#       _TF = T.Compose([T.Resize((224, 224)), T.ToTensor(),
-#                        T.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225])])
-#
-#       def run_model_inference(image_bytes):
-#           img = Image.open(BytesIO(image_bytes)).convert("RGB")
-#           x = _TF(img).unsqueeze(0)
-#           with torch.no_grad():
-#               out = _MODEL(x)                       # e.g. [detect_logit, 5 stage logits, wind]
-#           ...map `out` to the dict returned below...
-#
-# The endpoint only relies on the returned dict keys, so nothing else changes.
-# -----------------------------------------------------------------------------
+
 
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
+# ---- ML integration (teammate's CNN + temporal Random Forest) ---------------
+ML_DIR = Path(os.getenv("CYCLONE_ML_DIR", Path(__file__).resolve().parent.parent / "ml_engine"))
+if str(ML_DIR) not in sys.path:
+    sys.path.insert(0, str(ML_DIR))
+
+try:
+    from forecasting.predict import load_inference_model, predict_from_array
+    from forecasting.predict_stage import predict_stage as ml_predict_stage
+    from forecasting.inference_service import calculate_temporal_features, parse_observation_time
+
+    load_inference_model()  # load CNN weights once at start-up, not on the first request
+    ML_AVAILABLE = True
+except Exception as exc:  # missing weights / packages: API still runs on the placeholder
+    ML_AVAILABLE = False
+    print(f"[CycloneAI] ML models unavailable, using placeholder: {type(exc).__name__}: {exc}")
+
+KMH_PER_KNOT = 1.852
+
+# --- Image -> model input calibration ---------------------------------------
+# CONFIRM THESE THREE WITH YOUR TEAMMATE (see "Must confirm" below).
+
+
+
+#NEED CONFIRMATION
+# IR_INPUT_SIZE = (301, 301)
+# IR_MIN_VALUE = 0.0    # value that black (0) maps to
+# IR_MAX_VALUE = 1.0    # value that white (max) maps to
+# IR_INVERT = False       # flip if the PNG polarity is opposite to the .npy values
+
+
+# def preprocess_image_for_cnn(image_bytes: bytes) -> np.ndarray:
+#     """JPG/PNG bytes -> float32 array of shape (301, 301, 3), as predict_from_array expects."""
+#     try:
+#         img = Image.open(BytesIO(image_bytes))
+#         img.load()
+#     except (UnidentifiedImageError, OSError) as exc:
+#         raise ValueError("File is not a readable image.") from exc
+
+#     max_val = 65535.0 if img.mode.startswith("I") else 255.0       # 16-bit vs 8-bit PNG
+#     if img.mode not in ("L", "F") and not img.mode.startswith("I"):
+#         img = img.convert("L")                                      # RGB/RGBA/P -> greyscale
+#     gray = np.asarray(img.convert("F").resize(IR_INPUT_SIZE, Image.Resampling.BICUBIC),
+#                       dtype=np.float32)
+#     gray = np.clip(gray / max_val, 0.0, 1.0)                        # bicubic can overshoot
+#     if IR_INVERT:
+#         gray = 1.0 - gray
+#     ir = IR_MIN_VALUE + gray * (IR_MAX_VALUE - IR_MIN_VALUE)
+#     return np.stack([ir, ir, ir], axis=-1).astype(np.float32)       # model uses channel 0 only
+
+
+# # --- Previous-observation memory for the stage model ------------------------
+# _LAST_OBS: dict[str, Any] = {}
+# _LAST_OBS_LOCK = threading.Lock()
+
+
+# def _ml_stage(wind_kt: float, pressure_mb: float, filename: str | None) -> str | None:
+#     """Stage from the temporal Random Forest, or None if no valid history exists."""
+#     if not filename:
+#         return None
+#     try:
+#         obs_time = parse_observation_time(filename)  # needs ...YYYY.MM.DD.HHMM... in the filename
+#     except ValueError:
+#         return None
+
+#     current = {"observation_time": obs_time, "wind_speed_knots": wind_kt, "pressure_mb": pressure_mb}
+#     with _LAST_OBS_LOCK:
+#         previous = _LAST_OBS.get("obs")
+#         _LAST_OBS["obs"] = current
+#     if previous is None:
+#         return None
+#     try:
+#         feats = calculate_temporal_features(previous, current)  # raises if gap <= 0 h or > 6 h
+#     except ValueError:
+#         return None
+#     result = ml_predict_stage(
+#         wind_speed_knots=wind_kt,
+#         pressure_mb=pressure_mb,
+#         wind_change_6h=feats["wind_change_6h"],
+#         pressure_change_6h=feats["pressure_change_6h"],
+#     )
+#     return result["predicted_stage"]  # "Developing" | "Mature" | "Weakening"
 
 _STAGE_BASE_WIND = {"Formation": 45, "Developing": 70, "Intensifying": 120,
                     "Mature": 190, "Weakening": 90}
 
 
-def run_model_inference(image_bytes: bytes) -> dict[str, Any]:
+def _placeholder_inference(image_bytes: bytes) -> dict[str, Any]:
     """
     PLACEHOLDER inference. Replace with a real model (see notes above).
 
@@ -475,6 +542,39 @@ def run_model_inference(image_bytes: bytes) -> dict[str, Any]:
     return {"cyclone_detected": True, "stage": stage, "confidence": confidence,
             "estimated_wind_speed_kmh": wind, "model": "placeholder-heuristic-v0"}
 
+def run_model_inference(image_bytes: bytes, filename: str | None = None) -> dict[str, Any]:
+    """
+    cyclone_detected and confidence remain placeholder values.
+
+    estimated_wind_speed_kmh comes from the CNN prediction.
+
+    Stage currently uses the existing placeholder logic.
+    """
+    result = _placeholder_inference(image_bytes)
+    if not ML_AVAILABLE or not result["cyclone_detected"]:
+        return result  # same behaviour as before
+
+    try:
+        ml = predict_from_array(preprocess_image_for_cnn(image_bytes))
+    except Exception as exc:  # never fail the request because of the ML model
+        print(f"[CycloneAI] CNN inference failed, using placeholder: {type(exc).__name__}: {exc}")
+        return result
+
+    wind_kt = float(ml["predicted_wind_speed_knots"])
+    pressure = float(ml["predicted_pressure_mb"])
+    result["estimated_wind_speed_kmh"] = max(0, int(round(wind_kt * KMH_PER_KNOT)))
+    result["predicted_wind_speed_knots"] = round(wind_kt, 1)   # extra, additive fields
+    result["predicted_pressure_mb"] = round(pressure, 1)
+
+    # ml_stage = _ml_stage(wind_kt, pressure, filename)
+    # if ml_stage:
+    #     result["stage"] = ml_stage
+    #     result["stage_source"] = "temporal_random_forest"
+    #     result["model"] = "resnet18-cnn + temporal-rf (experimental)"                         #CONFIRMATION NEEDED
+    # else:
+    #     result["stage_source"] = "placeholder_heuristic"
+    #     result["model"] = "resnet18-cnn (experimental) + placeholder stage"
+    return result
 
 @app.post("/predict-image", tags=["inference"])
 async def predict_image(file: UploadFile = File(..., description="Satellite image (JPG/PNG)")):
@@ -486,7 +586,7 @@ async def predict_image(file: UploadFile = File(..., description="Satellite imag
     if len(data) > MAX_UPLOAD_BYTES:
         raise HTTPException(413, "Image too large (max 10 MB).")
     try:
-        result = run_model_inference(data)
+        result = await run_in_threadpool(run_model_inference, data, file.filename)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
 
