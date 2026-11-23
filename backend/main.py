@@ -572,6 +572,7 @@ def run_model_inference(image_bytes: bytes, filename: str | None = None) -> dict
     # else:
     #     result["stage_source"] = "placeholder_heuristic"
     #     result["model"] = "resnet18-cnn (experimental) + placeholder stage"
+    result["model"] = "CycloneCNN (experimental)"
     return result
 
 @app.post("/predict-image", tags=["inference"])
@@ -590,6 +591,7 @@ async def predict_image(file: UploadFile = File(..., description="Satellite imag
 
     result["imd_category"] = imd_category(result["estimated_wind_speed_kmh"])
     result["filename"] = file.filename
+
     return result
 
 
