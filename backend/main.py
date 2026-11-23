@@ -413,9 +413,9 @@ if str(ML_DIR) not in sys.path:
     sys.path.insert(0, str(ML_DIR))
 
 try:
-    from forecasting.predict import load_inference_model, predict_from_array
-    from forecasting.predict_stage import predict_stage as ml_predict_stage
-    from inference.inference_service import calculate_temporal_features, parse_observation_time
+    from ml_engine.forecasting.predict import load_inference_model, predict_from_array
+    from ml_engine.forecasting.predict_stage import predict_stage as ml_predict_stage
+    from ml_engine.inference.inference_service import calculate_temporal_features, parse_observation_time
 
     load_inference_model()  # load CNN weights once at start-up, not on the first request
     ML_AVAILABLE = True
