@@ -415,7 +415,7 @@ if str(ML_DIR) not in sys.path:
 try:
     from forecasting.predict import load_inference_model, predict_from_array
     from forecasting.predict_stage import predict_stage as ml_predict_stage
-    from forecasting.inference_service import calculate_temporal_features, parse_observation_time
+    from inference.inference_service import calculate_temporal_features, parse_observation_time
 
     load_inference_model()  # load CNN weights once at start-up, not on the first request
     ML_AVAILABLE = True
@@ -428,33 +428,31 @@ KMH_PER_KNOT = 1.852
 # --- Image -> model input calibration ---------------------------------------
 # CONFIRM THESE THREE WITH YOUR TEAMMATE (see "Must confirm" below).
 
-
-
 #NEED CONFIRMATION
-# IR_INPUT_SIZE = (301, 301)
-# IR_MIN_VALUE = 0.0    # value that black (0) maps to
-# IR_MAX_VALUE = 1.0    # value that white (max) maps to
-# IR_INVERT = False       # flip if the PNG polarity is opposite to the .npy values
+IR_INPUT_SIZE = (301, 301)
+IR_MIN_VALUE = 0.0    # value that black (0) maps to
+IR_MAX_VALUE = 1.0    # value that white (max) maps to
+IR_INVERT = False       # flip if the PNG polarity is opposite to the .npy values
 
 
-# def preprocess_image_for_cnn(image_bytes: bytes) -> np.ndarray:
-#     """JPG/PNG bytes -> float32 array of shape (301, 301, 3), as predict_from_array expects."""
-#     try:
-#         img = Image.open(BytesIO(image_bytes))
-#         img.load()
-#     except (UnidentifiedImageError, OSError) as exc:
-#         raise ValueError("File is not a readable image.") from exc
+def preprocess_image_for_cnn(image_bytes: bytes) -> np.ndarray:
+    """JPG/PNG bytes -> float32 array of shape (301, 301, 3), as predict_from_array expects."""
+    try:
+        img = Image.open(BytesIO(image_bytes))
+        img.load()
+    except (UnidentifiedImageError, OSError) as exc:
+        raise ValueError("File is not a readable image.") from exc
 
-#     max_val = 65535.0 if img.mode.startswith("I") else 255.0       # 16-bit vs 8-bit PNG
-#     if img.mode not in ("L", "F") and not img.mode.startswith("I"):
-#         img = img.convert("L")                                      # RGB/RGBA/P -> greyscale
-#     gray = np.asarray(img.convert("F").resize(IR_INPUT_SIZE, Image.Resampling.BICUBIC),
-#                       dtype=np.float32)
-#     gray = np.clip(gray / max_val, 0.0, 1.0)                        # bicubic can overshoot
-#     if IR_INVERT:
-#         gray = 1.0 - gray
-#     ir = IR_MIN_VALUE + gray * (IR_MAX_VALUE - IR_MIN_VALUE)
-#     return np.stack([ir, ir, ir], axis=-1).astype(np.float32)       # model uses channel 0 only
+    max_val = 65535.0 if img.mode.startswith("I") else 255.0       # 16-bit vs 8-bit PNG
+    if img.mode not in ("L", "F") and not img.mode.startswith("I"):
+        img = img.convert("L")                                      # RGB/RGBA/P -> greyscale
+    gray = np.asarray(img.convert("F").resize(IR_INPUT_SIZE, Image.Resampling.BICUBIC),
+                      dtype=np.float32)
+    gray = np.clip(gray / max_val, 0.0, 1.0)                        # bicubic can overshoot
+    if IR_INVERT:
+        gray = 1.0 - gray
+    ir = IR_MIN_VALUE + gray * (IR_MAX_VALUE - IR_MIN_VALUE)
+    return np.stack([ir, ir, ir], axis=-1).astype(np.float32)       # model uses channel 0 only
 
 
 # # --- Previous-observation memory for the stage model ------------------------
