@@ -55,12 +55,13 @@
         </div>
       </div>
 
-      <!-- NEW: satellite image upload -> POST /predict-image -->
+      <!-- Satellite image upload -> POST /predict-image -->
       <div class="control-group">
         <label for="image-input">Satellite Image AI Analysis</label>
         <label class="upload-box" id="upload-box" for="image-input">
-          <input type="file" id="image-input" class="visually-hidden" accept="image/*" />
-          <span id="upload-filename">📡 Click to choose a satellite image (JPG / PNG, max 10 MB)</span>
+          <input type="file" id="image-input" class="visually-hidden"
+            accept="image/png, image/jpeg, image/webp, image/tiff, .tif, .tiff" />
+          <span id="upload-filename">📡 Click to choose a satellite image (JPG / PNG / TIF, max 10 MB)</span>
         </label>
         <img id="image-preview" class="image-preview" alt="Selected satellite image preview" hidden />
         <button id="analyze-image-btn" class="primary-btn" disabled>🧠 Run AI Cyclone Detection</button>

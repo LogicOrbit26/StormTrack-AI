@@ -84,7 +84,7 @@ async function apiFetch(path, { params, method = "GET", body } = {}) {
 const apiJson = async (path, opts) => (await apiFetch(path, opts)).json();
 
 // ---------------------------------------------------------------------
-// 3. Map setup (unchanged look: dark Carto tiles)
+// 3. Map setup (dark Carto/Esri tiles)
 // ---------------------------------------------------------------------
 const map = L.map("map").setView([16.5, 86.5], 5);
 L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}", {
@@ -468,22 +468,36 @@ function showInference(html, isError = false) {
   box.innerHTML = html;
 }
 
+function resetUploadUI() {
+  selectedFile = null;
+  $("image-input").value = "";
+  const preview = $("image-preview");
+  preview.hidden = true;
+  preview.removeAttribute("src");
+  $("upload-filename").textContent = "📡 Click to choose a satellite image (JPG / PNG / TIF, max 10 MB)";
+  $("upload-box").classList.remove("has-file");
+  $("analyze-image-btn").disabled = true;
+}
+
 function onImageSelected() {
   const file = $("image-input").files[0];
   $("inference-result").hidden = true;
   if (previewUrl) { URL.revokeObjectURL(previewUrl); previewUrl = null; }
 
-  if (!file) { selectedFile = null; $("analyze-image-btn").disabled = true; return; }
-
-  if (!file.type.startsWith("image/")) {
-    selectedFile = null;
-    $("analyze-image-btn").disabled = true;
-    showInference("Please choose an image file (JPG / PNG).", true);
+  if (!file) {
+    resetUploadUI();
     return;
   }
+
+  const isValidImage = file.type.startsWith("image/") || /\.(tif|tiff)$/i.test(file.name);
+  if (!isValidImage) {
+    resetUploadUI();
+    showInference("Invalid file type. Please choose a satellite image (JPG, PNG, WebP, or TIF).", true);
+    return;
+  }
+
   if (file.size > MAX_UPLOAD_BYTES) {
-    selectedFile = null;
-    $("analyze-image-btn").disabled = true;
+    resetUploadUI();
     showInference("Image is larger than 10 MB.", true);
     return;
   }
@@ -491,6 +505,7 @@ function onImageSelected() {
   selectedFile = file;
   previewUrl = URL.createObjectURL(file);
   const preview = $("image-preview");
+  preview.onerror = () => { preview.hidden = true; }; // Hide broken preview if raw .tif isn't browser-renderable
   preview.src = previewUrl;
   preview.hidden = false;
   $("upload-filename").textContent = `🖼️ ${file.name}`;
