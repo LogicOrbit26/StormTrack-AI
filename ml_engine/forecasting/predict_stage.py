@@ -17,13 +17,13 @@ BASE_DIR = os.path.dirname(
 MODEL_PATH = os.path.join(
     BASE_DIR,
     "weights",
-    "stage_temporal_rf.pkl"
+    "stage_temporal_rf_past_only.pkl"
 )
 
 METADATA_PATH = os.path.join(
     BASE_DIR,
     "weights",
-    "stage_temporal_rf_metadata.json"
+    "stage_temporal_rf_past_only_metadata.json"
 )
 
 
@@ -35,12 +35,12 @@ def load_stage_model():
 
     if not os.path.exists(MODEL_PATH):
         raise FileNotFoundError(
-            f"Stage model not found: {MODEL_PATH}"
+            f"Past-only stage model not found: {MODEL_PATH}"
         )
 
     if not os.path.exists(METADATA_PATH):
         raise FileNotFoundError(
-            f"Metadata not found: {METADATA_PATH}"
+            f"Stage model metadata not found: {METADATA_PATH}"
         )
 
     model = joblib.load(MODEL_PATH)
@@ -50,18 +50,19 @@ def load_stage_model():
         "r",
         encoding="utf-8"
     ) as file:
-
         metadata = json.load(file)
+
+    print("Past-only stage model loaded successfully.")
 
     return model, metadata
 
 
-# Load once when the module is imported
+# Load model once when module is imported
 stage_model, stage_metadata = load_stage_model()
 
 
 # ============================================================
-# INPUT VALIDATION
+# MODEL CONFIGURATION
 # ============================================================
 
 FEATURES = stage_metadata["features"]
@@ -72,6 +73,15 @@ VALID_STAGES = [
     "Weakening"
 ]
 
+LABEL_TYPE = stage_metadata.get(
+    "label_type",
+    "past_only_rolling_wind_change_labels"
+)
+
+
+# ============================================================
+# INPUT VALIDATION
+# ============================================================
 
 def validate_inputs(
     wind_speed_knots,
@@ -91,11 +101,12 @@ def validate_inputs(
 
         if isinstance(value, bool):
             raise ValueError(
-                f"{name} must be a numeric value."
+                f"{name} must be numeric."
             )
 
         try:
             number = float(value)
+
         except (TypeError, ValueError):
             raise ValueError(
                 f"{name} must be numeric."
@@ -118,7 +129,7 @@ def validate_inputs(
 
 
 # ============================================================
-# PREDICTION FUNCTION
+# STAGE PREDICTION
 # ============================================================
 
 def predict_stage(
@@ -128,6 +139,7 @@ def predict_stage(
     pressure_change_6h
 ):
 
+    # Validate inputs
     validate_inputs(
         wind_speed_knots,
         pressure_mb,
@@ -135,20 +147,25 @@ def predict_stage(
         pressure_change_6h
     )
 
+    # Prepare input in the exact feature order
+    input_values = {
+        "wind_speed_knots": float(wind_speed_knots),
+        "pressure_mb": float(pressure_mb),
+        "wind_change_6h": float(wind_change_6h),
+        "pressure_change_6h": float(pressure_change_6h)
+    }
+
     input_data = pd.DataFrame(
-        [[
-            float(wind_speed_knots),
-            float(pressure_mb),
-            float(wind_change_6h),
-            float(pressure_change_6h)
-        ]],
+        [[input_values[feature] for feature in FEATURES]],
         columns=FEATURES
     )
 
+    # Predict cyclone stage
     predicted_stage = stage_model.predict(
         input_data
     )[0]
 
+    # Obtain model class scores
     probabilities = stage_model.predict_proba(
         input_data
     )[0]
@@ -164,14 +181,24 @@ def predict_stage(
         )
     }
 
+    # Return prediction
     return {
         "predicted_stage": str(predicted_stage),
+
         "class_probabilities": class_probabilities,
-        "model_name": stage_metadata["model_name"],
+
+        "model_name": stage_metadata.get(
+            "model_name",
+            "Past-Only Temporal Random Forest"
+        ),
+
         "model_status": "experimental_prototype",
-        "label_type": "retrospective_global_peak_labels",
+
+        "label_type": LABEL_TYPE,
+
         "warning": (
-            "Experimental prediction only. "
+            "Experimental prediction based on "
+            "past-only rolling wind-change labels. "
             "Not validated for operational cyclone warnings."
         )
     }
@@ -187,9 +214,11 @@ if __name__ == "__main__":
     print("CYCLONE LIFECYCLE STAGE PREDICTION")
     print("=" * 60)
 
-    # Example inputs for testing the function only.
-    # Replace these with actual observations when integrating.
+    print("\nModel:", stage_metadata.get("model_name"))
+    print("Label type:", LABEL_TYPE)
+    print("Features:", FEATURES)
 
+    # Example inputs for testing only
     result = predict_stage(
         wind_speed_knots=75,
         pressure_mb=970,

@@ -1,4 +1,3 @@
-
 import os
 import re
 import sys
@@ -6,6 +5,7 @@ import json
 from datetime import datetime, timezone
 
 import numpy as np
+
 
 # ============================================================
 # PATHS AND IMPORTS
@@ -20,6 +20,7 @@ if ML_DIR not in sys.path:
 
 from forecasting.predict import predict_cyclone_intensity
 from forecasting.predict_stage import predict_stage
+from inference.risk_assessment import assess_intensity_risk
 
 
 # ============================================================
@@ -30,7 +31,7 @@ MAX_INTERVAL_HOURS = 6
 
 MODEL_STATUS = "experimental_prototype"
 
-LABEL_TYPE = "retrospective_global_peak_labels"
+LABEL_TYPE = "past_only_rolling_wind_change_labels"
 
 
 # ============================================================
@@ -40,9 +41,6 @@ LABEL_TYPE = "retrospective_global_peak_labels"
 def parse_observation_time(image_path):
     """
     Extract observation timestamp from HURSAT filename.
-
-    Example:
-    2007151N14072.GONU.2007.05.31.0600.23.MET-7.013.hursat-b1.v06.npy
     """
 
     filename = os.path.basename(image_path)
@@ -178,10 +176,7 @@ def calculate_temporal_features(
     """
     Calculate six-hour-normalized temporal changes.
 
-    Uses the same formula as the Random Forest training script.
-
     Formula:
-
         change_6h = difference * 6 / elapsed_hours
 
     Only intervals greater than zero and at most six hours
@@ -246,18 +241,15 @@ def calculate_temporal_features(
 
     return {
         "elapsed_hours": round(
-            elapsed_hours,
-            3
+            elapsed_hours, 3
         ),
 
         "wind_change_6h": round(
-            wind_change_6h,
-            4
+            wind_change_6h, 4
         ),
 
         "pressure_change_6h": round(
-            pressure_change_6h,
-            4
+            pressure_change_6h, 4
         )
     }
 
@@ -271,11 +263,14 @@ def run_stage_prediction(
     temporal_features
 ):
     """
-    Run the temporal Random Forest stage classifier.
+    Run the past-only temporal Random Forest classifier.
 
     Inputs are CNN-generated wind and pressure estimates.
-    This is an experimental combination because the RF was
-    trained using IBTrACS observations.
+
+    Note:
+    The stage model was trained using IBTrACS observations.
+    CNN-generated measurements may introduce a training/
+    inference distribution mismatch.
     """
 
     result = predict_stage(
@@ -319,8 +314,59 @@ def run_stage_prediction(
 
         "stage_input_source": "cnn_prediction",
 
-        "temporal_features": temporal_features
+        "temporal_features": temporal_features,
+
+        "warning": result.get(
+            "warning",
+            "Experimental stage prediction only."
+        )
     }
+
+
+# ============================================================
+# RISK ASSESSMENT
+# ============================================================
+
+def run_risk_assessment(
+    current_observation,
+    stage=None,
+    temporal_features=None
+):
+    """
+    Run experimental intensity-based risk assessment.
+
+    Uses:
+        - Predicted wind speed
+        - Predicted atmospheric pressure
+        - Predicted cyclone stage, if available
+        - Six-hour wind change, if available
+
+    This is a rule-based prototype, not an operational
+    disaster-risk prediction.
+    """
+
+    wind_change = None
+
+    if temporal_features is not None:
+        wind_change = temporal_features.get(
+            "wind_change_6h"
+        )
+
+    result = assess_intensity_risk(
+        wind_speed_knots=current_observation[
+            "wind_speed_knots"
+        ],
+
+        pressure_mb=current_observation[
+            "pressure_mb"
+        ],
+
+        stage=stage,
+
+        wind_change_6h=wind_change
+    )
+
+    return result
 
 
 # ============================================================
@@ -335,13 +381,11 @@ def run_inference(
     Complete cyclone inference pipeline.
 
     Step 1: Predict current wind and pressure.
-    Step 2: If a previous image is available, predict its
-            wind and pressure.
-    Step 3: Calculate temporal changes.
-    Step 4: Predict lifecycle stage.
-
-    Stage prediction is unavailable if no valid previous
-    observation exists.
+    Step 2: Calculate initial risk assessment.
+    Step 3: Predict previous wind and pressure if available.
+    Step 4: Calculate temporal changes.
+    Step 5: Predict cyclone lifecycle stage.
+    Step 6: Update risk assessment using stage and wind change.
     """
 
     print("\nRunning cyclone inference...")
@@ -374,6 +418,14 @@ def run_inference(
     )
 
     # --------------------------------------------------------
+    # INITIAL RISK ASSESSMENT
+    # --------------------------------------------------------
+
+    initial_risk = run_risk_assessment(
+        current_observation=current_observation
+    )
+
+    # --------------------------------------------------------
     # BASE RESPONSE
     # --------------------------------------------------------
 
@@ -395,14 +447,29 @@ def run_inference(
 
         "stage": {
             "predicted_stage": None,
+
             "class_probabilities": None,
-            "model_name": "Temporal Random Forest",
+
+            "model_name": "Past-Only Temporal Random Forest",
+
             "model_status": MODEL_STATUS,
+
             "label_type": LABEL_TYPE,
+
             "stage_input_source": "cnn_prediction",
+
             "temporal_features": None,
-            "unavailable_reason": None
+
+            "unavailable_reason": None,
+
+            "warning": (
+                "Experimental prediction based on past-only "
+                "rolling wind-change labels. Not validated "
+                "for operational cyclone warnings."
+            )
         },
+
+        "risk": initial_risk,
 
         "warnings": [
             "Experimental research prototype only.",
@@ -413,7 +480,14 @@ def run_inference(
             "Random Forest was trained on IBTrACS observations, "
             "not CNN-generated measurements.",
 
-            "Lifecycle labels are retrospective global-peak labels.",
+            "Stage labels use past-only rolling "
+            "wind-change labels.",
+
+            "Risk assessment uses experimental intensity "
+            "thresholds only.",
+
+            "Risk assessment excludes trajectory and "
+            "population/infrastructure exposure.",
 
             "Not validated for operational cyclone warnings."
         ]
@@ -429,6 +503,8 @@ def run_inference(
             "Previous satellite observation is required "
             "to calculate temporal features."
         )
+
+        response["risk"]["input_values"]["stage"] = None
 
         return response
 
@@ -500,6 +576,23 @@ def run_inference(
 
     response["stage"]["unavailable_reason"] = None
 
+    # --------------------------------------------------------
+    # UPDATED RISK ASSESSMENT
+    # --------------------------------------------------------
+
+    response["risk"] = run_risk_assessment(
+        current_observation=current_observation,
+
+        stage=stage_result["predicted_stage"],
+
+        temporal_features=temporal_features
+    )
+
+    print("\nRisk assessment:")
+    print(
+        response["risk"]["risk_level"]
+    )
+
     return response
 
 
@@ -555,6 +648,12 @@ def get_sorted_images(image_directory):
 # ============================================================
 
 def create_satellite_heatmap(image_path, output_path):
+    """
+    Create a false-colour visualization of the satellite image.
+
+    This is a visualization, not an SST prediction.
+    """
+
     from PIL import Image
 
     image = np.load(image_path)
@@ -569,33 +668,61 @@ def create_satellite_heatmap(image_path, output_path):
         neginf=0.0
     )
 
-    low, high = np.percentile(image, [2, 98])
+    low, high = np.percentile(
+        image,
+        [2, 98]
+    )
 
     if high > low:
-        image = np.clip((image - low) / (high - low), 0, 1)
+        image = np.clip(
+            (image - low) / (high - low),
+            0,
+            1
+        )
     else:
         image = np.zeros_like(image)
 
-    grayscale = (image * 255).astype(np.uint8)
+    grayscale = (
+        image * 255
+    ).astype(np.uint8)
 
-    # False-colour visualization, not an SST prediction
     rgb = np.stack([
         grayscale,
         np.roll(grayscale, 60, axis=0),
         255 - grayscale
     ], axis=-1)
 
-    Image.fromarray(rgb).save(output_path)
+    Image.fromarray(rgb).save(
+        output_path
+    )
 
 
 def export_inference_outputs(result, image_path):
-    output_dir = os.path.join(ML_DIR, "outputs")
-    os.makedirs(output_dir, exist_ok=True)
 
-    json_path = os.path.join(output_dir, "predictions.json")
-    png_path = os.path.join(output_dir, "satellite_heatmap.png")
+    output_dir = os.path.join(
+        ML_DIR,
+        "outputs"
+    )
 
-    create_satellite_heatmap(image_path, png_path)
+    os.makedirs(
+        output_dir,
+        exist_ok=True
+    )
+
+    json_path = os.path.join(
+        output_dir,
+        "predictions.json"
+    )
+
+    png_path = os.path.join(
+        output_dir,
+        "satellite_heatmap.png"
+    )
+
+    create_satellite_heatmap(
+        image_path,
+        png_path
+    )
 
     export_data = dict(result)
 
@@ -605,20 +732,33 @@ def export_inference_outputs(result, image_path):
     }
 
     export_data["coordinates"] = None
+
     export_data["coordinate_note"] = (
         "Coordinates are not predicted by the current ML models."
     )
 
-    with open(json_path, "w", encoding="utf-8") as file:
-        json.dump(export_data, file, indent=4, allow_nan=False)
+    with open(
+        json_path,
+        "w",
+        encoding="utf-8"
+    ) as file:
+
+        json.dump(
+            export_data,
+            file,
+            indent=4,
+            allow_nan=False
+        )
 
     print("\nExported JSON:", json_path)
     print("Exported PNG:", png_path)
 
     return json_path, png_path
 
+
+
 # ============================================================
-# STANDALONE TEST
+# STANDALONE TEST - NARGIS
 # ============================================================
 
 if __name__ == "__main__":
@@ -627,24 +767,71 @@ if __name__ == "__main__":
         ML_DIR,
         "dataset",
         "processed",
-        "real_gonu_meteosat7",
+        "real_nargis_meteosat7",
         "images"
     )
 
-    image_paths = get_sorted_images(
-        SAMPLE_DIR
-    )
+    # --------------------------------------------------------
+    # GET CHRONOLOGICALLY SORTED IMAGES
+    # --------------------------------------------------------
+
+    image_paths = get_sorted_images(SAMPLE_DIR)
 
     if len(image_paths) < 2:
         raise FileNotFoundError(
-            "At least two valid satellite images are required."
+            "At least two valid NARGIS satellite images are required."
         )
 
-    previous_image = image_paths[0]
-    current_image = image_paths[1]
+    # --------------------------------------------------------
+    # SELECT TARGET IMAGE
+    # --------------------------------------------------------
+
+    target_image_name = (
+        "2008117N11090.NARGIS.2008.05.02."
+        "0900.46.MET-7.096.hursat-b1.v06.npy"
+    )
+
+    current_image = os.path.join(
+        SAMPLE_DIR,
+        target_image_name
+    )
+
+    if not os.path.isfile(current_image):
+        raise FileNotFoundError(
+            f"Target NARGIS image not found: {current_image}"
+        )
+
+    # --------------------------------------------------------
+    # FIND TARGET IMAGE IN SORTED LIST
+    # --------------------------------------------------------
+
+    current_image = os.path.abspath(current_image)
+
+    image_paths = [
+        os.path.abspath(path)
+        for path in image_paths
+    ]
+
+    if current_image not in image_paths:
+        raise ValueError(
+            "Target image was not found in the sorted image list."
+        )
+
+    current_index = image_paths.index(current_image)
+
+    if current_index == 0:
+        raise ValueError(
+            "No previous NARGIS image is available."
+        )
+
+    previous_image = image_paths[current_index - 1]
+
+    # --------------------------------------------------------
+    # DISPLAY INPUTS
+    # --------------------------------------------------------
 
     print("=" * 65)
-    print("STORMTRACK-AI COMBINED INFERENCE")
+    print("STORMTRACK-AI NARGIS COMBINED INFERENCE")
     print("=" * 65)
 
     print("\nPrevious image:")
@@ -653,13 +840,80 @@ if __name__ == "__main__":
     print("\nCurrent image:")
     print(os.path.basename(current_image))
 
+    # --------------------------------------------------------
+    # RUN COMPLETE INFERENCE
+    # --------------------------------------------------------
+
     result = run_inference(
         current_image_path=current_image,
         previous_image_path=previous_image
     )
-    export_inference_outputs(result, current_image)
+
+    # --------------------------------------------------------
+    # SAVE NARGIS OUTPUTS SEPARATELY
+    # --------------------------------------------------------
+
+    output_dir = os.path.join(
+        ML_DIR,
+        "outputs",
+        "NARGIS"
+    )
+
+    os.makedirs(
+        output_dir,
+        exist_ok=True
+    )
+
+    json_path = os.path.join(
+        output_dir,
+        "predictions.json"
+    )
+
+    png_path = os.path.join(
+        output_dir,
+        "satellite_heatmap.png"
+    )
+
+    create_satellite_heatmap(
+        current_image,
+        png_path
+    )
+
+    export_data = dict(result)
+
+    export_data["visualization"] = {
+        "satellite_heatmap": "satellite_heatmap.png",
+        "source_image": os.path.basename(current_image)
+    }
+
+    export_data["coordinates"] = None
+
+    export_data["coordinate_note"] = (
+        "Coordinates are not predicted by the current ML models."
+    )
+
+    with open(
+        json_path,
+        "w",
+        encoding="utf-8"
+    ) as file:
+
+        json.dump(
+            export_data,
+            file,
+            indent=4,
+            allow_nan=False
+        )
+
+    # --------------------------------------------------------
+    # DISPLAY FINAL RESULT
+    # --------------------------------------------------------
+
+    print("\nNARGIS JSON:", json_path)
+    print("NARGIS heatmap:", png_path)
+
     print("\n" + "=" * 65)
-    print("FINAL INFERENCE RESULT")
+    print("FINAL NARGIS INFERENCE RESULT")
     print("=" * 65)
 
     print(
@@ -670,5 +924,5 @@ if __name__ == "__main__":
     )
 
     print("\n" + "=" * 65)
-    print("INFERENCE COMPLETED")
+    print("NARGIS INFERENCE COMPLETED")
     print("=" * 65)

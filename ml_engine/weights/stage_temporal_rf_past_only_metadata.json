@@ -1,0 +1,25 @@
+{
+    "model_name": "Past-Only Temporal Random Forest",
+    "model_type": "RandomForestClassifier",
+    "features": [
+        "wind_speed_knots",
+        "pressure_mb",
+        "wind_change_6h",
+        "pressure_change_6h"
+    ],
+    "classes": [
+        "Developing",
+        "Mature",
+        "Weakening"
+    ],
+    "training_storm": "GONU",
+    "validation_storm": "GONU",
+    "testing_storm": "NARGIS",
+    "model_status": "experimental_prototype",
+    "label_type": "past_only_rolling_wind_change_labels",
+    "n_estimators": 300,
+    "max_depth": 4,
+    "random_state": 42,
+    "test_accuracy": 0.5373134328358209,
+    "test_macro_f1": 0.5463328941589811
+}
