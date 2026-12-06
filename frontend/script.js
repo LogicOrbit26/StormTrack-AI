@@ -1,43 +1,28 @@
 "use strict";
 
-/* =====================================================================
-   CycloneAI frontend  ->  FastAPI backend integration
-   Backend: http://127.0.0.1:8000   (uvicorn main:app --reload --port 8000)
-
-   Endpoints used
-     GET  /storms                                   -> storm list + tracks (cached once)
-     GET  /vulnerability/{storm}/{step_index}       -> district risk table + overall risk
-     GET  /alert-translate?stage&wind_speed_kmh&lang-> localized broadcast text + severity
-     GET  /generate-bulletin/{storm}/{step_index}   -> PDF download
-     GET  /generate-audio?storm_name&step_index&lang-> MP3 voice broadcast
-     POST /predict-image (multipart field "file")   -> satellite image analysis
-   ===================================================================== */
-
 // ---------------------------------------------------------------------
 // 1. Config, state and small helpers
 // ---------------------------------------------------------------------
 const API_BASE = "http://127.0.0.1:8000";
 const KMH_PER_KNOT = 1.852;
-const MAX_UPLOAD_BYTES = 10 * 1024 * 1024; // same limit as the backend
+const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
 
 const state = {
-  storms: {},          // { "Fani": {...storm from GET /storms} }
-  key: null,           // selected storm name (exact backend spelling)
-  idx: 0,              // selected step_index (0-based, matches backend)
+  storms: {},          // { "Amphan": {...}, "[LIVE RADAR] Bay of Bengal System BOB-01": {...} }
+  key: null,
+  idx: 0,
   layerColor: "#ef4444",
-  vuln: null,          // last GET /vulnerability response
-  alert: null,         // last GET /alert-translate response
+  vuln: null,
+  alert: null,
 };
 
 const $ = (id) => document.getElementById(id);
 const clamp = (v, lo, hi) => Math.min(Math.max(v, lo), hi);
 const kmhToKt = (kmh) => Math.round(kmh / KMH_PER_KNOT);
 
-// Escape text before putting it into innerHTML templates.
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) =>
   ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
-// "2019-05-03T00:00:00Z" -> "2019-05-03 00:00 UTC"
 const fmtTime = (iso) => iso.replace("T", " ").replace(/:\d\d(\.\d+)?Z$/, " UTC");
 
 const currentStorm = () => state.storms[state.key] || null;
@@ -58,13 +43,12 @@ class ApiError extends Error {
   constructor(message, status) { super(message); this.status = status; }
 }
 
-// FastAPI errors are {"detail": "..."} or {"detail": [{msg: "..."}]} (422)
 async function readErrorMessage(res) {
   try {
     const body = await res.clone().json();
     if (typeof body.detail === "string") return body.detail;
     if (Array.isArray(body.detail)) return body.detail.map((d) => d.msg).join("; ");
-  } catch (_) { /* body was not JSON */ }
+  } catch (_) { }
   return `HTTP ${res.status} ${res.statusText}`;
 }
 
@@ -84,7 +68,7 @@ async function apiFetch(path, { params, method = "GET", body } = {}) {
 const apiJson = async (path, opts) => (await apiFetch(path, opts)).json();
 
 // ---------------------------------------------------------------------
-// 3. Map setup (dark Carto/Esri tiles)
+// 3. Map setup
 // ---------------------------------------------------------------------
 const map = L.map("map").setView([16.5, 86.5], 5);
 L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}", {
@@ -94,7 +78,7 @@ L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_D
 const mapLayers = L.layerGroup().addTo(map);
 
 // ---------------------------------------------------------------------
-// 4. Rendering that only needs the cached GET /storms data (instant)
+// 4. Local rendering
 // ---------------------------------------------------------------------
 function setBanner(cssClass, title, text) {
   const banner = $("alert-banner");
@@ -111,7 +95,6 @@ function renderMap(storm, idx) {
   const traj = storm.trajectory;
   mapLayers.clearLayers();
 
-  // Blue = track up to the selected point, orange dashed = selected point + next 4 steps
   const past = traj.slice(0, idx + 1).map((p) => [p.lat, p.lon]);
   const ahead = traj.slice(idx, idx + 5);
 
@@ -121,7 +104,6 @@ function renderMap(storm, idx) {
       { color: "#f97316", weight: 3.5, dashArray: "8, 8" }).addTo(mapLayers);
   }
 
-  // Uncertainty cone: real per-step radius from the backend (metres)
   ahead.forEach((p) => {
     L.circle([p.lat, p.lon], {
       radius: p.uncertainty_radius_m,
@@ -132,14 +114,12 @@ function renderMap(storm, idx) {
     }).addTo(mapLayers);
   });
 
-  // Landfall marker (storm metadata from the backend)
   if (storm.landfall) {
     L.circleMarker([storm.landfall.lat, storm.landfall.lon], {
       radius: 6, color: "#ffffff", fillColor: "#facc15", fillOpacity: 1, weight: 2,
     }).addTo(mapLayers).bindTooltip(`Landfall: ${storm.landfall.place}`);
   }
 
-  // Current eye marker
   const pt = traj[idx];
   L.circleMarker([pt.lat, pt.lon], {
     radius: 9, color: "#ffffff", fillColor: state.layerColor, fillOpacity: 1, weight: 3,
@@ -169,7 +149,6 @@ function renderProjections(traj, idx) {
     </tr>`).join("");
 }
 
-// Wind change versus the nearest earlier step that is >= 12 h before the selected one
 function intensityTrend(traj, idx) {
   const cur = traj[idx];
   let ref = null;
@@ -194,7 +173,6 @@ const EYEWALL_BY_STAGE = {
 
 function renderRI(traj, idx) {
   const pt = traj[idx];
-
   const trend = intensityTrend(traj, idx);
   $("ri-trend-label").textContent = trend ? `${trend.hours}h Intensity Trend` : "Intensity Trend";
   $("ri-trend").textContent = trend ? `${trend.delta >= 0 ? "+" : ""}${trend.delta} km/h` : "N/A (first point)";
@@ -212,7 +190,6 @@ function renderRI(traj, idx) {
   const shearNote = pt.wind_shear_kt < 10 ? "Low Shear - Supports Deepening"
     : pt.wind_shear_kt < 20 ? "Moderate Shear" : "High Shear - Inhibits Intensification";
   $("ri-shear").textContent = `${pt.wind_shear_kt} knots (${shearNote})`;
-
   $("ri-eye").textContent = EYEWALL_BY_STAGE[pt.stage] || "—";
 }
 
@@ -223,7 +200,6 @@ function renderLocal() {
   state.idx = clamp(state.idx, 0, traj.length - 1);
   const pt = traj[state.idx];
 
-  // Slider + ticks follow the real number of backend steps
   const slider = $("timeline-slider");
   slider.min = 1;
   slider.max = traj.length;
@@ -234,7 +210,6 @@ function renderLocal() {
   $("point-counter").textContent =
     `Point ${state.idx + 1} / ${traj.length}${pt.is_forecast ? " · Forecast" : ""}`;
 
-  // KPIs
   $("kpi-time").textContent = fmtTime(pt.timestamp);
   $("kpi-wind").textContent = `${pt.wind_speed_kmh} km/h (${kmhToKt(pt.wind_speed_kmh)} kt)`;
   $("kpi-pressure").textContent = `${pt.pressure_hpa} hPa`;
@@ -247,7 +222,7 @@ function renderLocal() {
 }
 
 // ---------------------------------------------------------------------
-// 5. Panels that come from the backend (vulnerability, alert, banner)
+// 5. Backend panels (vulnerability, alert, banner)
 // ---------------------------------------------------------------------
 function renderBanner() {
   const pt = currentPoint();
@@ -298,7 +273,7 @@ let vulnSeq = 0;
 async function refreshVulnerability() {
   const storm = currentStorm();
   if (!storm) return;
-  const seq = ++vulnSeq; // ignore out-of-order responses while the slider is moving
+  const seq = ++vulnSeq;
   const tbody = $("vulnerability-tbody");
   if (!state.vuln) tbody.innerHTML = `<tr><td colspan="5">Loading vulnerability data…</td></tr>`;
   try {
@@ -333,11 +308,10 @@ async function refreshAlert() {
   }
 }
 
-// One debounced entry point so dragging the slider doesn't flood the API
 const refreshBackendPanels = debounce(() => { refreshVulnerability(); refreshAlert(); }, 150);
 
 // ---------------------------------------------------------------------
-// 6. Bulletin download (GET /generate-bulletin)
+// 6. Bulletin download
 // ---------------------------------------------------------------------
 function setBusy(btn, busy, busyLabel) {
   if (busy) {
@@ -384,7 +358,7 @@ async function downloadBulletin() {
 }
 
 // ---------------------------------------------------------------------
-// 7. Siren + server-generated voice broadcast (GET /generate-audio)
+// 7. Siren + voice broadcast
 // ---------------------------------------------------------------------
 let activeAudio = null;
 let activeAudioUrl = null;
@@ -394,7 +368,6 @@ function stopAudio() {
   if (activeAudioUrl) { URL.revokeObjectURL(activeAudioUrl); activeAudioUrl = null; }
 }
 
-// Same WebAudio siren as before; resolves when it has finished (~1.3 s)
 function playSiren() {
   return new Promise((resolve) => {
     try {
@@ -412,7 +385,7 @@ function playSiren() {
       osc.stop(ctx.currentTime + 1.3);
       osc.onended = () => { ctx.close(); resolve(); };
     } catch (_) { resolve(); }
-    setTimeout(resolve, 1500); // safety net if onended never fires
+    setTimeout(resolve, 1500);
   });
 }
 
@@ -425,7 +398,6 @@ async function playBroadcast() {
   setBusy(btn, true, "⏳ Generating voice broadcast…");
   setStatus("audio-status", "");
   try {
-    // Fetch the MP3 while the siren plays, so there is no extra waiting
     const [res] = await Promise.all([
       apiFetch("/generate-audio", {
         params: { storm_name: storm.name, step_index: state.idx, lang },
@@ -441,7 +413,6 @@ async function playBroadcast() {
     });
     await activeAudio.play();
 
-    // gTTS has no Odia voice: the backend falls back to English
     const fellBack = res.headers.get("X-TTS-Language-Fallback") || lang === "or";
     setStatus("audio-status", fellBack && lang === "or"
       ? "🔊 Playing. Odia voice is not supported by gTTS, so the broadcast is in English."
@@ -456,7 +427,7 @@ async function playBroadcast() {
 }
 
 // ---------------------------------------------------------------------
-// 8. Satellite image upload (POST /predict-image)
+// 8. Satellite image upload & CNN+GRU stream forecast
 // ---------------------------------------------------------------------
 let selectedFile = null;
 let previewUrl = null;
@@ -484,10 +455,7 @@ function onImageSelected() {
   $("inference-result").hidden = true;
   if (previewUrl) { URL.revokeObjectURL(previewUrl); previewUrl = null; }
 
-  if (!file) {
-    resetUploadUI();
-    return;
-  }
+  if (!file) { resetUploadUI(); return; }
 
   const isValidImage = file.type.startsWith("image/") || /\.(tif|tiff)$/i.test(file.name);
   if (!isValidImage) {
@@ -505,7 +473,7 @@ function onImageSelected() {
   selectedFile = file;
   previewUrl = URL.createObjectURL(file);
   const preview = $("image-preview");
-  preview.onerror = () => { preview.hidden = true; }; // Hide broken preview if raw .tif isn't browser-renderable
+  preview.onerror = () => { preview.hidden = true; };
   preview.src = previewUrl;
   preview.hidden = false;
   $("upload-filename").textContent = `🖼️ ${file.name}`;
@@ -533,7 +501,7 @@ async function analyzeImage() {
   setBusy(btn, true, "⏳ Analysing image…");
   try {
     const form = new FormData();
-    form.append("file", selectedFile); // field name must be "file"
+    form.append("file", selectedFile);
     const result = await apiJson("/predict-image", { method: "POST", body: form });
     renderInference(result);
   } catch (err) {
@@ -544,23 +512,120 @@ async function analyzeImage() {
   }
 }
 
+async function predictSequenceOnMap() {
+  const btn = $("predict-seq-btn");
+  setBusy(btn, true, "⏳ Running CNN+GRU stream forecast…");
+  try {
+    const files = $("image-input").files;
+    const form = new FormData();
+    if (files && files.length >= 4) {
+      Array.from(files).slice(-4).forEach((f) => form.append("files", f));
+    }
+
+    const selectedStorm = $("storm-select").value;
+    const res = await apiJson(`/predict-sequence?storm_name=${encodeURIComponent(selectedStorm)}`, {
+      method: "POST",
+      body: form,
+    });
+
+    mapLayers.clearLayers();
+    const pastCoords = res.past_track.map((p) => [p.lat, p.lon]);
+    const fcCoords = [
+      pastCoords[pastCoords.length - 1],
+      ...res.predicted_trajectory.map((p) => [p.lat, p.lon]),
+    ];
+
+    L.polyline(pastCoords, { color: "#38bdf8", weight: 4 }).addTo(mapLayers);
+    L.polyline(fcCoords, { color: "#f97316", weight: 4, dashArray: "8, 8" }).addTo(mapLayers);
+
+    res.predicted_trajectory.forEach((p) => {
+      L.circle([p.lat, p.lon], {
+        radius: p.uncertainty_radius_m,
+        color: "#f97316",
+        fillColor: "#f97316",
+        fillOpacity: 0.18,
+        weight: 1.5,
+      }).addTo(mapLayers).bindPopup(
+        `<b>+${p.horizon_hours}h CNN+GRU Forecast</b><br>Lat: ${p.lat}°N, Lon: ${p.lon}°E<br>Wind: ${p.wind_speed_kmh} km/h`
+      );
+    });
+
+    const latest = pastCoords[pastCoords.length - 1];
+    L.circleMarker(latest, {
+      radius: 9, color: "#ffffff", fillColor: "#ef4444", fillOpacity: 1, weight: 3,
+    }).addTo(mapLayers).bindPopup(`<b>${esc(selectedStorm)} (CNN+GRU Stream)</b><br>Current Eye`);
+
+    map.setView(latest, 5);
+
+    $("projections-tbody").innerHTML = res.predicted_trajectory.map((p) => `
+      <tr>
+        <td class="mono">+${p.horizon_hours} Hours (CNN+GRU)</td>
+        <td class="mono">${p.lat.toFixed(2)}° N</td>
+        <td class="mono">${p.lon.toFixed(2)}° E</td>
+        <td class="mono">${p.wind_speed_kmh} km/h (${kmhToKt(p.wind_speed_kmh)} kt)</td>
+        <td class="mono">—</td>
+        <td>${esc(p.imd_category)}</td>
+      </tr>`).join("");
+
+    showInference(
+      `<div class="row"><span>Sequence Model</span><strong class="mono">${esc(res.model)}</strong></div>` +
+      `<div class="row"><span>+24h Predicted Eye</span><strong class="mono">${res.predicted_trajectory[3].lat}°N, ${res.predicted_trajectory[3].lon}°E</strong></div>`
+    );
+  } catch (err) {
+    showInference(`⚠️ ${esc(err.message)}`, true);
+  } finally {
+    setBusy(btn, false);
+  }
+}
+
 // ---------------------------------------------------------------------
-// 9. Event listeners
+// 9. Live Active Cyclones Feed
+// ---------------------------------------------------------------------
+async function loadLiveStorms() {
+  const btn = $("live-feed-btn");
+  setBusy(btn, true, "⏳ Fetching live telemetry feed…");
+  try {
+    const data = await apiJson("/live-storms");
+    if (!data.storms || data.storms.length === 0) return;
+
+    data.storms.forEach((s) => {
+      state.storms[s.name] = s;
+    });
+
+    const sel = $("storm-select");
+    sel.innerHTML = Object.values(state.storms)
+      .map((s) => `<option value="${esc(s.name)}">${esc(s.name)} (${esc(s.basin)})</option>`)
+      .join("");
+
+    sel.value = data.storms[0].name;
+    sel.dispatchEvent(new Event("change"));
+  } catch (err) {
+    alert(`Live feed error: ${err.message}`);
+  } finally {
+    setBusy(btn, false);
+  }
+}
+
+// ---------------------------------------------------------------------
+// 10. Event listeners & Startup
 // ---------------------------------------------------------------------
 $("storm-select").addEventListener("change", (e) => {
   state.key = e.target.value;
   const storm = currentStorm();
-  state.idx = storm.forecast_start_index - 1;   // last observed point = "now"
+  state.idx = storm.forecast_start_index - 1;
   state.vuln = null;
   state.alert = null;
   renderLocal();
   refreshBackendPanels();
 });
 
+$("predict-seq-btn").addEventListener("click", predictSequenceOnMap);
+$("live-feed-btn").addEventListener("click", loadLiveStorms);
+
 $("timeline-slider").addEventListener("input", (e) => {
   state.idx = parseInt(e.target.value, 10) - 1;
-  renderLocal();            // instant (local data)
-  refreshBackendPanels();   // debounced (API)
+  renderLocal();
+  refreshBackendPanels();
 });
 
 $("lang-select").addEventListener("change", refreshAlert);
@@ -580,16 +645,12 @@ $("play-siren-btn").addEventListener("click", playBroadcast);
 $("image-input").addEventListener("change", onImageSelected);
 $("analyze-image-btn").addEventListener("click", analyzeImage);
 
-// ---------------------------------------------------------------------
-// 10. Startup: load all storms once from GET /storms
-// ---------------------------------------------------------------------
 async function init() {
   try {
     const data = await apiJson("/storms");
     state.storms = {};
-    data.storms.forEach((s) => { state.storms[s.name] = s; }); // keyed by exact backend name
+    data.storms.forEach((s) => { state.storms[s.name] = s; });
 
-    // Rebuild the dropdown from the backend so names always match exactly
     const select = $("storm-select");
     select.innerHTML = "";
     data.storms.forEach((s) => {
@@ -608,7 +669,7 @@ async function init() {
     refreshAlert();
   } catch (err) {
     setBanner("alert-high", "❌ BACKEND UNAVAILABLE:",
-      `${err.message} Start it with "uvicorn main:app --reload --port 8000" inside the backend folder, then reload this page.`);
+      `${err.message} Start it with "python -m uvicorn backend.main:app --reload --port 8000" from the root folder.`);
   }
 }
 

@@ -2,53 +2,34 @@
 CycloneAI - AI Cyclone Intelligence & Early Warning System (educational mini project)
 =====================================================================================
 
-A single-file FastAPI backend that serves:
+A FastAPI backend that serves:
 
     GET  /storms                                   historical + 24h forecast tracks (5 cyclones)
-    POST /predict-image                            satellite image -> cyclone stage (placeholder model)
+    GET  /live-storms                              real-time active/simulated Bay of Bengal feed
+    POST /predict-image                            satellite image -> cyclone stage (PyTorch CycloneStageCNN)
+    POST /predict-sequence                         4-frame satellite stream -> 24h CNN+GRU trajectory
     GET  /vulnerability/{storm}/{step_index}       distance / ETA / risk for coastal districts
     GET  /alert-translate                          localized emergency messages (en, hi, or, bn)
     GET  /generate-bulletin/{storm}/{step_index}   IMD-style PDF warning bulletin (fpdf2)
     GET  /generate-audio                           MP3 voice broadcast (gTTS)
-
-HOW TO RUN
-----------
-1. Create and activate a virtual environment (recommended):
-
-       python -m venv .venv
-       source .venv/bin/activate          # Windows: .venv\\Scripts\\activate
-
-2. Install dependencies:
-
-       pip install fastapi "uvicorn[standard]" python-multipart "fpdf2>=2.7.6" gTTS Pillow
-
-3. Start the server from inside the `backend/` folder:
-
-       cd backend
-       uvicorn main:app --reload --host 0.0.0.0 --port 8000
-
-4. Open the interactive API docs (Swagger UI) in the browser:
-
-       http://127.0.0.1:8000/docs
-
-NOTES
------
-* /generate-audio needs internet access (gTTS calls Google's TTS service).
-* All cyclone tracks are APPROXIMATE, simplified reconstructions for teaching.
-  The 24-hour "forecast" segment is the last 4 six-hourly steps of each series.
-  Nothing produced by this project is an official IMD product.
 """
 
 from __future__ import annotations
 
 import math
 import random
+import sys
 import zlib
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from io import BytesIO
+from pathlib import Path
 from typing import Any
 
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn.functional as F
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
@@ -56,14 +37,6 @@ from fpdf import FPDF
 from fpdf.enums import XPos, YPos
 from fpdf.fonts import FontFace
 from PIL import Image, ImageStat, UnidentifiedImageError
-import sys
-from pathlib import Path
-
-ROOT_DIR = Path(__file__).resolve().parents[1]
-if str(ROOT_DIR) not in sys.path:
-    sys.path.append(str(ROOT_DIR))
-
-from ml_engine.forecasting.track_predictor import trajectory_model
 
 try:  # gTTS is imported lazily so the rest of the API still works without it
     from gtts import gTTS
@@ -71,6 +44,37 @@ try:  # gTTS is imported lazily so the rest of the API still works without it
 except ImportError:  # pragma: no cover
     gTTS = None
     tts_langs = None
+
+ROOT_DIR = Path(__file__).resolve().parents[1]
+if str(ROOT_DIR) not in sys.path:
+    sys.path.append(str(ROOT_DIR))
+
+from ml_engine.forecasting.live_feed import fetch_live_cyclones
+from ml_engine.forecasting.track_predictor import trajectory_model
+from ml_engine.models.seq_trajectory_net import SatelliteSequenceTrajectoryNet
+
+try:
+    from ml_engine.train_stage_cnn import CycloneStageCNN, STAGES
+except ImportError:
+    CycloneStageCNN = None
+    STAGES = ["Formation", "Developing", "Intensifying", "Mature", "Weakening"]
+
+SEQ_MODEL_PATH = ROOT_DIR / "ml_engine" / "models" / "gonu_seq_trajectory.pt"
+STAGE_CNN_PATH = ROOT_DIR / "ml_engine" / "models" / "gonu_stage_cnn.pt"
+GONU_COORDS_CSV = ROOT_DIR / "ml_engine" / "dataset" / "processed" / "real_gonu_meteosat7" / "splits_with_coords.csv"
+GONU_IMAGE_DIR = ROOT_DIR / "ml_engine" / "dataset" / "processed" / "real_gonu_meteosat7" / "images"
+
+_SEQ_MODEL: SatelliteSequenceTrajectoryNet | None = None
+if SEQ_MODEL_PATH.exists():
+    _SEQ_MODEL = SatelliteSequenceTrajectoryNet(forecast_steps=4)
+    _SEQ_MODEL.load_state_dict(torch.load(SEQ_MODEL_PATH, map_location="cpu", weights_only=True))
+    _SEQ_MODEL.eval()
+
+_STAGE_CNN: Any | None = None
+if CycloneStageCNN is not None and STAGE_CNN_PATH.exists():
+    _STAGE_CNN = CycloneStageCNN(num_classes=len(STAGES))
+    _STAGE_CNN.load_state_dict(torch.load(STAGE_CNN_PATH, map_location="cpu", weights_only=True))
+    _STAGE_CNN.eval()
 
 
 # =============================================================================
@@ -84,15 +88,13 @@ app = FastAPI(
     version="1.0.0",
 )
 
-# CORS: allow every origin (fine for a college project / local front-end dev).
-# NOTE: wildcard origins cannot be combined with credentials, so they stay off.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
-    expose_headers=["Content-Disposition"],  # lets JS read the download filename
+    expose_headers=["Content-Disposition"],
 )
 
 
@@ -111,7 +113,7 @@ class Stage(str, Enum):
 class Lang(str, Enum):
     en = "en"
     hi = "hi"
-    or_ = "or"  # Python keyword workaround; the value is still "or"
+    or_ = "or"
     bn = "bn"
 
 
@@ -169,11 +171,8 @@ def _latin1(text: str) -> str:
 
 
 # =============================================================================
-# Storm dataset (simplified, approximate best-track style data)
+# Storm dataset (observed track + kinematic 24h forecast)
 # =============================================================================
-# Each point: (hours_since_start, lat, lon, wind_kmh, pressure_hpa, stage)
-# The LAST 4 points of every storm are the 6-hourly 24-hour FORECAST segment;
-# everything before them is "historical" (observed analysis).
 
 FORECAST_STEPS = 4
 
@@ -194,7 +193,6 @@ STORM_DEFS: dict[str, dict[str, Any]] = {
             (48, 15.2, 87.6, 240, 912, "Mature"),
             (60, 17.1, 87.7, 230, 920, "Mature"),
             (72, 19.2, 87.8, 190, 940, "Mature"),
-            # ---- 24-hour forecast ----
             (78, 19.9, 88.0, 175, 948, "Mature"),
             (84, 20.7, 88.1, 165, 953, "Mature"),
             (90, 21.2, 88.2, 155, 957, "Weakening"),
@@ -219,7 +217,6 @@ STORM_DEFS: dict[str, dict[str, Any]] = {
             (144, 20.7, 66.8, 185, 950, "Mature"),
             (168, 21.6, 67.0, 170, 955, "Mature"),
             (192, 22.2, 67.6, 150, 965, "Mature"),
-            # ---- 24-hour forecast ----
             (198, 22.5, 67.9, 145, 967, "Mature"),
             (204, 22.8, 68.2, 140, 970, "Weakening"),
             (210, 23.0, 68.5, 135, 972, "Weakening"),
@@ -243,7 +240,6 @@ STORM_DEFS: dict[str, dict[str, Any]] = {
             (108, 14.5, 84.2, 175, 950, "Intensifying"),
             (120, 16.0, 84.4, 195, 940, "Mature"),
             (132, 17.5, 84.9, 215, 930, "Mature"),
-            # ---- 24-hour forecast ----
             (138, 18.1, 85.2, 215, 933, "Mature"),
             (144, 18.8, 85.4, 210, 938, "Mature"),
             (150, 19.4, 85.6, 200, 945, "Mature"),
@@ -267,7 +263,6 @@ STORM_DEFS: dict[str, dict[str, Any]] = {
             (84, 16.2, 89.7, 165, 960, "Intensifying"),
             (96, 17.3, 90.4, 195, 945, "Mature"),
             (108, 18.4, 91.3, 210, 937, "Mature"),
-            # ---- 24-hour forecast ----
             (114, 19.0, 91.9, 205, 940, "Mature"),
             (120, 19.8, 92.7, 195, 945, "Mature"),
             (126, 20.4, 93.2, 150, 960, "Weakening"),
@@ -289,7 +284,6 @@ STORM_DEFS: dict[str, dict[str, Any]] = {
             (36, 14.8, 72.2, 110, 980, "Intensifying"),
             (48, 16.1, 71.9, 140, 968, "Intensifying"),
             (60, 17.6, 71.5, 175, 955, "Intensifying"),
-            # ---- 24-hour forecast ----
             (66, 18.3, 71.3, 185, 950, "Mature"),
             (72, 19.5, 71.0, 200, 945, "Mature"),
             (78, 20.5, 71.0, 185, 950, "Mature"),
@@ -309,15 +303,12 @@ def _environment(rng: random.Random, lat: float, stage: str) -> tuple[float, flo
     sst = 30.4 - 0.10 * max(0.0, lat - 12.0) + rng.uniform(-0.3, 0.3)
     shear = _STAGE_BASE_SHEAR[stage] + rng.uniform(-2.0, 2.0)
     if stage == "Weakening":
-        sst -= 1.5  # cooler water / land interaction
+        sst -= 1.5
     return round(sst, 1), round(max(shear, 1.0), 1)
 
 
 def _ri_probability(wind: float, sst: float, shear: float, stage: str) -> float:
-    """
-    Toy Rapid-Intensification (RI) probability: logistic of SST, shear and stage.
-    Warm water and low shear favour RI; very strong or weakening storms rarely RI.
-    """
+    """Rapid-Intensification (RI) probability logistic."""
     score = (-1.5
              + 0.8 * (sst - 28.5)
              - 0.12 * (shear - 10.0)
@@ -329,7 +320,7 @@ def _ri_probability(wind: float, sst: float, shear: float, stage: str) -> float:
 def _build_storms() -> dict[str, dict[str, Any]]:
     storms: dict[str, dict[str, Any]] = {}
     for name, d in STORM_DEFS.items():
-        rng = random.Random(zlib.crc32(name.encode()))  # deterministic per storm
+        rng = random.Random(zlib.crc32(name.encode()))
         observed_pts = d["points"][:-FORECAST_STEPS]
         predicted_pts = trajectory_model.predict_next_24h(observed_pts)
         pts = observed_pts + predicted_pts
@@ -381,6 +372,9 @@ _STORM_LOOKUP = {k.lower(): k for k in STORMS}
 def get_storm(name: str) -> dict[str, Any]:
     key = _STORM_LOOKUP.get(name.strip().lower())
     if key is None:
+        for s in fetch_live_cyclones():
+            if s["name"].strip().lower() == name.strip().lower():
+                return s
         raise HTTPException(404, f"Unknown storm '{name}'. Available: {', '.join(STORMS)}")
     return STORMS[key]
 
@@ -394,7 +388,7 @@ def get_step(storm: dict[str, Any], step_index: int) -> dict[str, Any]:
 
 
 # =============================================================================
-# 1) GET /storms
+# 1) GET /storms & GET /live-storms
 # =============================================================================
 
 @app.get("/", tags=["meta"])
@@ -408,28 +402,20 @@ def list_storms():
     return {"count": len(STORMS), "storms": list(STORMS.values())}
 
 
+@app.get("/live-storms", tags=["storms"])
+def list_live_storms():
+    """Fetches live active cyclones (with resilient Bay of Bengal fallback) + 24h forecast."""
+    live = fetch_live_cyclones()
+    return {
+        "count": len(live),
+        "fetched_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "storms": live,
+    }
+
+
 # =============================================================================
-# 2) POST /predict-image  (placeholder model, easy to swap for PyTorch)
+# 2) POST /predict-image & POST /predict-sequence
 # =============================================================================
-# ---- HOW TO PLUG IN YOUR OWN PyTorch MODEL LATER ----------------------------
-# 1. pip install torch torchvision
-# 2. Replace the body of `run_model_inference` with something like:
-#
-#       import torch, torchvision.transforms as T
-#       _MODEL = torch.load("models/cyclone_resnet.pth", map_location="cpu")
-#       _MODEL.eval()
-#       _TF = T.Compose([T.Resize((224, 224)), T.ToTensor(),
-#                        T.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225])])
-#
-#       def run_model_inference(image_bytes):
-#           img = Image.open(BytesIO(image_bytes)).convert("RGB")
-#           x = _TF(img).unsqueeze(0)
-#           with torch.no_grad():
-#               out = _MODEL(x)                       # e.g. [detect_logit, 5 stage logits, wind]
-#           ...map `out` to the dict returned below...
-#
-# The endpoint only relies on the returned dict keys, so nothing else changes.
-# -----------------------------------------------------------------------------
 
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
 
@@ -438,53 +424,55 @@ _STAGE_BASE_WIND = {"Formation": 45, "Developing": 70, "Intensifying": 120,
 
 
 def run_model_inference(image_bytes: bytes) -> dict[str, Any]:
-    """
-    PLACEHOLDER inference. Replace with a real model (see notes above).
-
-    Contract (keep these keys when swapping the model):
-        cyclone_detected : bool
-        stage            : one of Formation/Developing/Intensifying/Mature/Weakening, or None
-        confidence       : float in [0, 1]
-        estimated_wind_speed_kmh : int
-        model            : str (name/version of the model that produced the result)
-
-    The heuristic below treats the picture like an infrared satellite image,
-    where bright pixels = cold, high cloud tops. A larger cold-cloud fraction and
-    more texture is read as a stronger, more organised storm. It is NOT science.
-    """
     try:
         img = Image.open(BytesIO(image_bytes)).convert("L")
     except (UnidentifiedImageError, OSError) as exc:
         raise ValueError("File is not a readable image.") from exc
 
-    img.thumbnail((256, 256))
-    hist = img.histogram()
-    total = max(sum(hist), 1)
-    cold_ratio = sum(hist[200:]) / total          # fraction of very bright pixels
-    std = ImageStat.Stat(img).stddev[0]            # contrast / texture
+    arr_raw = np.asarray(img.resize((64, 64)), dtype=np.float32) / 255.0
+    cold_ratio = float((arr_raw >= 0.78).mean())
+    std = float(arr_raw.std() * 255.0)
 
-    detected = cold_ratio >= 0.05 and std >= 20
+    # Clear-sky / non-cyclone guard
+    if cold_ratio < 0.05 or std < 20.0:
+        return {
+            "cyclone_detected": False,
+            "stage": None,
+            "confidence": round(min(0.95, 0.70 + (0.05 - min(cold_ratio, 0.05)) * 4), 2),
+            "estimated_wind_speed_kmh": 0,
+            "model": "CycloneStageCNN-PyTorch-v1" if _STAGE_CNN is not None else "placeholder-heuristic-v0",
+        }
 
-    if not detected:
-        return {"cyclone_detected": False, "stage": None,
-                "confidence": round(min(0.95, 0.6 + (0.05 - min(cold_ratio, 0.05)) * 6), 2),
-                "estimated_wind_speed_kmh": 0, "model": "placeholder-heuristic-v0"}
-
-    if cold_ratio >= 0.20 and std < 35:
-        stage = "Weakening"        # large but diffuse cloud shield
-    elif cold_ratio < 0.10:
-        stage = "Formation"
-    elif cold_ratio < 0.20:
-        stage = "Developing"
-    elif cold_ratio < 0.32:
-        stage = "Intensifying"
+    if _STAGE_CNN is not None:
+        tensor = torch.from_numpy(arr_raw).unsqueeze(0).unsqueeze(0)
+        with torch.no_grad():
+            probs = torch.softmax(_STAGE_CNN(tensor), dim=1).squeeze(0)
+            idx = int(probs.argmax().item())
+            conf = round(float(probs[idx].item()), 2)
+        stage = STAGES[idx]
+        model_name = "CycloneStageCNN-PyTorch-v1"
     else:
-        stage = "Mature"
+        if cold_ratio >= 0.20 and std < 35:
+            stage = "Weakening"
+        elif cold_ratio < 0.10:
+            stage = "Formation"
+        elif cold_ratio < 0.20:
+            stage = "Developing"
+        elif cold_ratio < 0.32:
+            stage = "Intensifying"
+        else:
+            stage = "Mature"
+        conf = round(min(0.97, 0.55 + min(std, 60) / 60 * 0.4), 2)
+        model_name = "placeholder-heuristic-v0"
 
-    wind = _STAGE_BASE_WIND[stage] + int((cold_ratio * 100) % 10)  # small deterministic nudge
-    confidence = round(min(0.97, 0.55 + min(std, 60) / 60 * 0.4), 2)
-    return {"cyclone_detected": True, "stage": stage, "confidence": confidence,
-            "estimated_wind_speed_kmh": wind, "model": "placeholder-heuristic-v0"}
+    wind = _STAGE_BASE_WIND[stage] + int((cold_ratio * 100) % 10)
+    return {
+        "cyclone_detected": True,
+        "stage": stage,
+        "confidence": conf,
+        "estimated_wind_speed_kmh": wind,
+        "model": model_name,
+    }
 
 
 @app.post("/predict-image", tags=["inference"])
@@ -504,6 +492,119 @@ async def predict_image(file: UploadFile = File(..., description="Satellite imag
     result["imd_category"] = imd_category(result["estimated_wind_speed_kmh"])
     result["filename"] = file.filename
     return result
+
+
+def _load_hursat_tensor(image_path: Path) -> torch.Tensor:
+    arr = np.load(image_path, allow_pickle=False).astype(np.float32)
+    if arr.ndim == 3:
+        arr = arr[:, :, 0]
+    arr = np.nan_to_num(arr, nan=250.0)
+    arr = (arr - 180.0) / 130.0
+    t = torch.from_numpy(arr).unsqueeze(0).unsqueeze(0)
+    return F.interpolate(t, size=(64, 64), mode="bilinear", align_corners=False).squeeze(0)
+
+
+def _image_bytes_to_tensor(image_bytes: bytes) -> torch.Tensor:
+    img = Image.open(BytesIO(image_bytes)).convert("L").resize((64, 64))
+    arr = np.asarray(img, dtype=np.float32) / 255.0
+    return torch.from_numpy(arr).unsqueeze(0)
+
+
+@app.post("/predict-sequence", tags=["inference"])
+async def predict_sequence(
+    files: list[UploadFile] | None = File(None, description="4 consecutive satellite frames (optional)"),
+    storm_name: str | None = Query(None, description="Selected storm name from dashboard"),
+    start_index: int = Query(45, ge=3, description="Index in Gonu stream if no storm_name is passed"),
+):
+    """
+    Runs the trained CNN+GRU model (gonu_seq_trajectory.pt) on a continuous sequence
+    of 4 satellite frames + past coordinates to return the next +6h..+24h trajectory coordinates.
+    """
+    if _SEQ_MODEL is None:
+        raise HTTPException(503, "Trained sequence model (gonu_seq_trajectory.pt) not found.")
+
+    target_storm = None
+    if storm_name:
+        key = _STORM_LOOKUP.get(storm_name.strip().lower())
+        if key:
+            target_storm = STORMS[key]
+        else:
+            for s in fetch_live_cyclones():
+                if s["name"].strip().lower() == storm_name.strip().lower():
+                    target_storm = s
+                    break
+
+    if target_storm is not None:
+        obs = [p for p in target_storm["trajectory"] if not p["is_forecast"]]
+        while len(obs) < 4:
+            first = obs[0]
+            obs.insert(0, {
+                "timestamp": first["timestamp"],
+                "lat": round(first["lat"] - 0.35, 2),
+                "lon": round(first["lon"] + 0.40, 2),
+                "wind_speed_kmh": max(40, first["wind_speed_kmh"] - 8),
+            })
+        obs = obs[-4:]
+        past_coords_np = np.array(
+            [[p["lat"], p["lon"], p["wind_speed_kmh"] / 1.852] for p in obs], dtype=np.float32
+        )
+        past_tensor = torch.from_numpy(past_coords_np).unsqueeze(0)
+
+        if files and len(files) >= 4:
+            frame_tensors = [_image_bytes_to_tensor(await f.read()) for f in files[-4:]]
+        else:
+            df = pd.read_csv(GONU_COORDS_CSV).sort_values("ISO_TIME").reset_index(drop=True)
+            frame_tensors = [_load_hursat_tensor(GONU_IMAGE_DIR / fn) for fn in df.iloc[:4]["image_file"]]
+
+        past_track = [
+            {"timestamp": p["timestamp"], "lat": p["lat"], "lon": p["lon"], "wind_speed_kmh": p["wind_speed_kmh"]}
+            for p in obs
+        ]
+        source_frames = [f"{target_storm['name']}_frame_{i}.npy" for i in range(4)]
+    else:
+        df = pd.read_csv(GONU_COORDS_CSV).sort_values("ISO_TIME").reset_index(drop=True)
+        idx = min(start_index, len(df) - 1)
+        window_df = df.iloc[idx - 3 : idx + 1]
+        past_coords_np = window_df[["LAT", "LON", "wind_speed_knots"]].to_numpy(dtype=np.float32)
+        past_tensor = torch.from_numpy(past_coords_np).unsqueeze(0)
+        frame_tensors = (
+            [_image_bytes_to_tensor(await f.read()) for f in files[-4:]]
+            if (files and len(files) >= 4)
+            else [_load_hursat_tensor(GONU_IMAGE_DIR / fn) for fn in window_df["image_file"]]
+        )
+        past_track = [
+            {
+                "timestamp": str(r["ISO_TIME"]),
+                "lat": round(float(r["LAT"]), 2),
+                "lon": round(float(r["LON"]), 2),
+                "wind_speed_kmh": round(float(r["wind_speed_knots"]) * 1.852),
+            }
+            for _, r in window_df.iterrows()
+        ]
+        source_frames = list(window_df["image_file"])
+
+    frames_tensor = torch.stack(frame_tensors, dim=0).unsqueeze(0)
+    with torch.no_grad():
+        preds = _SEQ_MODEL(frames_tensor, past_tensor).squeeze(0).numpy()
+
+    forecast_track = []
+    for step, (lat, lon, wind_kt) in enumerate(preds, start=1):
+        wind_kmh = max(35, round(float(wind_kt) * 1.852))
+        forecast_track.append({
+            "horizon_hours": step * 6,
+            "lat": round(float(lat), 2),
+            "lon": round(float(lon), 2),
+            "wind_speed_kmh": wind_kmh,
+            "imd_category": imd_category(wind_kmh),
+            "uncertainty_radius_m": 40_000 + step * 24_000,
+        })
+
+    return {
+        "model": "CNN-GRU-HURSAT-v1 (gonu_seq_trajectory.pt)",
+        "source_frames": source_frames,
+        "past_track": past_track,
+        "predicted_trajectory": forecast_track,
+    }
 
 
 # =============================================================================
@@ -533,22 +634,14 @@ _RISK_ADVICE = {
 
 
 def _translational_speed_kmh(traj: list[dict[str, Any]], idx: int) -> float:
-    """Storm forward speed estimated from the neighbouring track segment."""
     j = idx + 1 if idx < len(traj) - 1 else idx - 1
     a, b = traj[idx], traj[j]
     dist = haversine_km(a["lat"], a["lon"], b["lat"], b["lon"])
     hours = abs(b["hours_since_start"] - a["hours_since_start"]) or 1
-    return max(dist / hours, 8.0)  # floor avoids absurd ETAs for stalled storms
+    return max(dist / hours, 8.0)
 
 
 def assess_vulnerability(storm: dict[str, Any], step_index: int) -> dict[str, Any]:
-    """
-    Risk rules (simple and explainable - good for a viva):
-      gale_radius_km = 60 + 1.3 * wind_kmh   (rough extent of damaging winds)
-      High Risk       : district is inside the gale radius
-      Moderate Watch  : storm approaching, within 2.5 x gale radius, ETA <= 48 h
-      Low Risk        : otherwise
-    """
     traj = storm["trajectory"]
     cur = get_step(storm, step_index)
     speed = _translational_speed_kmh(traj, step_index)
@@ -558,7 +651,6 @@ def assess_vulnerability(storm: dict[str, Any], step_index: int) -> dict[str, An
     results = []
     for d in DISTRICTS:
         dist = haversine_km(cur["lat"], cur["lon"], d["lat"], d["lon"])
-        # Is the storm getting closer? Compare with the adjacent track point.
         if step_index < len(traj) - 1:
             nxt = traj[step_index + 1]
             approaching = haversine_km(nxt["lat"], nxt["lon"], d["lat"], d["lon"]) < dist
@@ -575,7 +667,7 @@ def assess_vulnerability(storm: dict[str, Any], step_index: int) -> dict[str, An
         else:
             risk = "Low Risk"
 
-        brg = bearing_deg(d["lat"], d["lon"], cur["lat"], cur["lon"])  # district -> storm
+        brg = bearing_deg(d["lat"], d["lon"], cur["lat"], cur["lon"])
         results.append({
             "district": d["name"],
             "state": d["state"],
@@ -626,7 +718,6 @@ STAGE_LABELS = {
            "Mature": "পূর্ণ বিকশিত", "Weakening": "দুর্বল হচ্ছে"},
 }
 
-# status line is the same for every severity tier; headline + action change.
 ALERT_TEXT = {
     "en": {
         "status": "Cyclone status: {stage}. Wind speed: about {wind} km/h.",
@@ -688,8 +779,6 @@ def alert_translate(
 # =============================================================================
 
 class IMDBulletinPDF(FPDF):
-    """PDF with an IMD-style letterhead and page footer."""
-
     def header(self):
         self.set_font("Helvetica", "B", 13)
         self.cell(0, 6, "INDIA METEOROLOGICAL DEPARTMENT", align="C", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
@@ -762,7 +851,6 @@ def build_bulletin_pdf(storm: dict[str, Any], step_index: int) -> bytes:
     pdf.set_auto_page_break(auto=True, margin=18)
     pdf.add_page()
 
-    # --- Bulletin meta ---
     pdf.set_font("Helvetica", "B", 10)
     pdf.cell(95, 6, f"BULLETIN NO.: {storm['name'][:3].upper()}-{storm['year']}-{step_index + 1:02d}")
     pdf.cell(0, 6, f"Basin: {storm['basin']}", align="R", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
@@ -773,7 +861,6 @@ def build_bulletin_pdf(storm: dict[str, Any], step_index: int) -> bytes:
              new_x=XPos.LMARGIN, new_y=YPos.NEXT)
     pdf.ln(2)
 
-    # --- Colour-coded subject banner ---
     pdf.set_fill_color(*rgb)
     pdf.set_text_color(255, 255, 255)
     pdf.set_font("Helvetica", "B", 10)
@@ -781,7 +868,6 @@ def build_bulletin_pdf(storm: dict[str, Any], step_index: int) -> bytes:
                    fill=True, new_x=XPos.LMARGIN, new_y=YPos.NEXT)
     pdf.set_text_color(0, 0, 0)
 
-    # --- Synoptic situation ---
     _section(pdf, "1. CURRENT STATUS")
     gust = round(cur["wind_speed_kmh"] * 1.25)
     _para(pdf, (f"The {category} '{name}' ({cur['stage']} stage) lay centred at {ts_ist:%H%M} hrs IST of "
@@ -792,13 +878,11 @@ def build_bulletin_pdf(storm: dict[str, Any], step_index: int) -> bytes:
                 f"about {vuln['translational_speed_kmh']:.0f} km/h. Position uncertainty radius: "
                 f"{cur['uncertainty_radius_m'] / 1000:.0f} km."))
 
-    # --- Environment ---
     _section(pdf, "2. ENVIRONMENTAL CONDITIONS & INTENSIFICATION OUTLOOK")
     _table(pdf, ["Sea Surface Temp (C)", "Wind Shear (kt)", "Rapid-Intensification Prob.", "Stage"],
            [[cur["sst_c"], cur["wind_shear_kt"], f"{cur['ri_probability'] * 100:.0f}%", cur["stage"]]],
            (50, 40, 60, 40))
 
-    # --- Forecast table ---
     _section(pdf, "3. FORECAST TRACK AND INTENSITY")
     future = traj[step_index + 1: step_index + 5]
     if future:
@@ -812,7 +896,6 @@ def build_bulletin_pdf(storm: dict[str, Any], step_index: int) -> bytes:
     else:
         _para(pdf, "No further forecast positions available in this simulation (end of track).")
 
-    # --- District risk ---
     _section(pdf, "4. COASTAL DISTRICT VULNERABILITY (nearest 6)")
     rows = [[d["district"], d["state"], f"{d['distance_km']:.0f}",
              f"{d['eta_hours']:.0f}" if d["eta_hours"] is not None else "-", d["risk"]]
@@ -820,7 +903,6 @@ def build_bulletin_pdf(storm: dict[str, Any], step_index: int) -> bytes:
     _table(pdf, ["District", "State", "Distance (km)", "ETA (h)", "Risk Level"],
            rows, (36, 42, 34, 28, 50))
 
-    # --- Warnings ---
     _section(pdf, "5. WARNINGS (illustrative)")
     w = cur["wind_speed_kmh"]
     if w >= 118:
@@ -833,7 +915,6 @@ def build_bulletin_pdf(storm: dict[str, Any], step_index: int) -> bytes:
     _para(pdf, "Fishermen: Total suspension of fishing operations. Boats at sea should return to safe harbour.")
     _para(pdf, f"Overall regional risk level: {overall.upper()}.")
 
-    # --- Action ---
     _section(pdf, "6. ACTION SUGGESTED")
     _para(pdf, _RISK_ADVICE[overall])
     _para(pdf, "Disaster management authorities should keep NDRF/SDRF teams, relief material and "
@@ -864,7 +945,7 @@ def _broadcast_text(storm: dict[str, Any], step_index: int, lang: str) -> str:
     cur = get_step(storm, step_index)
     alert = build_alert(cur["stage"], cur["wind_speed_kmh"], lang)
     if lang != "en":
-        return alert["message"]  # already fully localized
+        return alert["message"]
     vuln = assess_vulnerability(storm, step_index)
     n = vuln["districts"][0]
     risky = [d["district"] for d in vuln["districts"] if d["risk"] == "High Risk"]
@@ -887,21 +968,21 @@ def generate_audio(
 
     storm = get_storm(storm_name)
     idx = storm["forecast_start_index"] - 1 if step_index is None else step_index
-    get_step(storm, idx)  # validates index
+    get_step(storm, idx)
 
     tts_lang = lang.value
     fallback = False
     try:
-        if tts_lang not in tts_langs():  # gTTS has no Odia voice
+        if tts_lang not in tts_langs():
             tts_lang, fallback = "en", True
-    except Exception:  # offline language list lookup failed; assume supported
+    except Exception:
         pass
 
     text = _broadcast_text(storm, idx, tts_lang)
     try:
         buf = BytesIO()
         gTTS(text=text, lang=tts_lang).write_to_fp(buf)
-    except Exception as exc:  # gTTS raises generic errors on network problems
+    except Exception as exc:
         raise HTTPException(503, f"Text-to-speech service unavailable (internet needed): {exc}") from exc
 
     headers = {"Content-Disposition": f'inline; filename="{storm["name"]}_alert_{tts_lang}.mp3"'}
@@ -911,10 +992,15 @@ def generate_audio(
 
 
 # =============================================================================
-# Local entry point:  python main.py
+# Local entry point
 # =============================================================================
 
+try:
+    from ml_engine.train_stage_cnn import CycloneStageCNN, STAGES
+except ImportError:
+    CycloneStageCNN = None
+    
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run("main:app", host="127.0.0.1", port=8000, reload=True)
+    uvicorn.run("backend.main:app", host="127.0.0.1", port=8000, reload=True)

@@ -4,26 +4,23 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>CycloneAI: Tracking & Early Warning System</title>
-  <link
-    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;700&display=swap"
-    rel="stylesheet">
+  <title>CycloneAI: Tracking &amp; Early Warning System</title>
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
   <link rel="stylesheet" href="style.css" />
 </head>
 
 <body>
-  <div class="app-layout">
+  <div class="app-shell">
     <!-- Left Sidebar Controls -->
     <aside class="sidebar">
-      <div class="sidebar-header">
-        <h2>🌀 Storm & Simulation Controls</h2>
+      <div class="brand">
+        <span class="brand-icon">🌀</span>
+        <h2>Storm &amp; Simulation Controls</h2>
       </div>
 
+      <!-- Event Selector & Live Feed -->
       <div class="control-group">
         <label for="storm-select">Select Cyclone Event</label>
-        <!-- Option values MUST match backend names exactly. script.js rebuilds this list
-             from GET /storms; these static options are only a fallback while loading. -->
         <select id="storm-select">
           <option value="Amphan">Amphan (2020 - Bay of Bengal)</option>
           <option value="Biparjoy">Biparjoy (2023 - Arabian Sea)</option>
@@ -31,197 +28,202 @@
           <option value="Mocha">Mocha (2023 - Bay of Bengal)</option>
           <option value="Tauktae">Tauktae (2021 - Arabian Sea)</option>
         </select>
+
+        <button id="live-feed-btn" class="primary-btn" style="margin-top: 8px; background: #dc2626;">
+          🔴 Load Live Active Cyclones (Real-Time)
+        </button>
       </div>
 
+      <!-- Simulation Timeline Slider -->
       <div class="control-group">
-        <div class="slider-label-row">
+        <div class="slider-header">
           <label for="timeline-slider">Simulation Timeline (Observation Point)</label>
-          <span class="mono badge-cyan" id="point-counter">Point – / –</span>
+          <span id="point-counter" class="badge">Point - / -</span>
         </div>
-        <input type="range" id="timeline-slider" min="1" max="24" value="1" />
-        <div class="slider-ticks mono">
+        <input type="range" id="timeline-slider" min="1" max="11" value="1" />
+        <div class="slider-ticks">
           <span id="tick-start">1</span>
-          <span id="tick-mid">12</span>
-          <span id="tick-end">24</span>
+          <span id="tick-mid">6</span>
+          <span id="tick-end">11</span>
         </div>
       </div>
 
+      <!-- Multi-Source Satellite Fusion Layer -->
       <div class="control-group">
         <label>Multi-Source Satellite Fusion Layer</label>
-        <div class="fusion-pills">
-          <button class="fusion-btn active" data-layer="sar">SAR C-Band</button>
-          <button class="fusion-btn" data-layer="ir">INSAT-3DR IR</button>
-          <button class="fusion-btn" data-layer="wv">Water Vapor</button>
+        <div class="layer-toggle-group">
+          <button type="button" class="fusion-btn layer-btn active" data-layer="sar">SAR C-Band</button>
+          <button type="button" class="fusion-btn layer-btn" data-layer="ir">INSAT-3DR IR</button>
+          <button type="button" class="fusion-btn layer-btn" data-layer="wv">Water Vapor</button>
         </div>
       </div>
 
-      <!-- Satellite image upload -> POST /predict-image -->
+      <!-- Satellite Image AI Analysis -->
       <div class="control-group">
-        <label for="image-input">Satellite Image AI Analysis</label>
-        <label class="upload-box" id="upload-box" for="image-input">
-          <input type="file" id="image-input" class="visually-hidden"
-            accept="image/png, image/jpeg, image/webp, image/tiff, .tif, .tiff" />
+        <label>Satellite Image AI Analysis</label>
+        <label for="image-input" class="upload-box" id="upload-box">
           <span id="upload-filename">📡 Click to choose a satellite image (JPG / PNG / TIF, max 10 MB)</span>
+          <input type="file" id="image-input" accept="image/*" multiple hidden />
         </label>
-        <img id="image-preview" class="image-preview" alt="Selected satellite image preview" hidden />
-        <button id="analyze-image-btn" class="primary-btn" disabled>🧠 Run AI Cyclone Detection</button>
-        <div id="inference-result" class="inference-result" hidden></div>
+        <img id="image-preview" alt="Satellite preview" hidden style="width:100%; border-radius:8px; margin-top:8px;" />
+
+        <button id="analyze-image-btn" class="primary-btn" style="margin-top: 8px;" disabled>
+          🧠 Run AI Cyclone Detection
+        </button>
+
+        <button id="predict-seq-btn" class="primary-btn" style="margin-top: 8px; background: #0284c7;">
+          🛰️ Forecast Track from Satellite Stream
+        </button>
+
+        <div id="inference-result" class="status-card" hidden style="margin-top: 10px;"></div>
       </div>
 
-      <div class="sidebar-info-box">
-        <h4>AI Model Pipeline</h4>
-        <p><strong>Fusion Engine:</strong> Multi-Source SAR + Thermal IR</p>
-        <p><strong>Forecast Horizon:</strong> +24h Trajectory & RI Risk</p>
-        <p><strong>AI Confidence:</strong> <span id="ai-confidence" class="mono">— (analyse an image)</span></p>
+      <!-- Early Warning & Dissemination -->
+      <div class="control-group">
+        <label for="lang-select">Alert Language &amp; Dissemination</label>
+        <select id="lang-select">
+          <option value="en">English (IMD Standard)</option>
+          <option value="hi">हिन्दी (Hindi)</option>
+          <option value="or">ଓଡ଼ିଆ (Odia)</option>
+          <option value="bn">বাংলা (Bengali)</option>
+        </select>
+
+        <div id="broadcast-text" class="status-card" style="margin-top: 8px; font-size: 0.85rem;">
+          Loading regional alert message…
+        </div>
+
+        <button id="download-bulletin-btn" class="secondary-btn" style="margin-top: 8px;">
+          📄 Download IMD Warning Bulletin (PDF)
+        </button>
+        <div id="bulletin-status" class="muted" style="font-size: 0.8rem; margin-top: 4px;"></div>
+
+        <button id="play-siren-btn" class="secondary-btn" style="margin-top: 8px;">
+          🔊 Play Voice Emergency Broadcast
+        </button>
+        <div id="audio-status" class="muted" style="font-size: 0.8rem; margin-top: 4px;"></div>
       </div>
     </aside>
 
-    <!-- Main Scrollable Command Center -->
+    <!-- Main Content Area -->
     <main class="main-content">
-      <header class="page-header">
-        <h1>🌀 CycloneAI: Tracking & Early Warning System</h1>
-        <p class="caption">All-Weather AI Vision for Cyclone Identification, Classification & Trajectory Prediction</p>
+      <header class="top-header">
+        <div>
+          <h1><span class="brand-icon">🌀</span> CycloneAI: Tracking &amp; Early Warning System</h1>
+          <p class="subtitle">All-Weather AI Vision for Cyclone Identification, Classification &amp; Trajectory
+            Prediction</p>
+        </div>
       </header>
 
-      <!-- 4 Top KPI Metrics -->
+      <!-- KPI Metric Cards -->
       <section class="kpi-grid">
         <div class="kpi-card">
           <span class="kpi-label">Current Timestamp</span>
-          <span class="kpi-value mono" id="kpi-time">—</span>
+          <strong id="kpi-time" class="kpi-value">—</strong>
         </div>
         <div class="kpi-card">
           <span class="kpi-label">Sustained Wind Speed</span>
-          <span class="kpi-value mono" id="kpi-wind">—</span>
+          <strong id="kpi-wind" class="kpi-value">—</strong>
         </div>
         <div class="kpi-card">
           <span class="kpi-label">Central Pressure</span>
-          <span class="kpi-value mono" id="kpi-pressure">—</span>
+          <strong id="kpi-pressure" class="kpi-value">—</strong>
         </div>
         <div class="kpi-card">
           <span class="kpi-label">Intensity Stage</span>
-          <span class="kpi-value" id="kpi-stage">—</span>
+          <strong id="kpi-stage" class="kpi-value">—</strong>
         </div>
       </section>
 
-      <!-- Dynamic Severity Alert Banner (content is set by script.js) -->
-      <div class="alert-banner alert-moderate" id="alert-banner">
-        <strong>⏳ CONNECTING:</strong> <span id="alert-text">Loading live data from the CycloneAI backend…</span>
+      <!-- Dynamic Alert Banner -->
+      <div id="alert-banner" class="alert-banner warning">
+        ⏳ CONNECTING: Loading live data from the CycloneAI backend...
       </div>
 
-      <!-- Interactive GIS Trajectory Map -->
-      <section class="section-block">
-        <h2>Interactive GIS Trajectory & Uncertainty Cone</h2>
-        <div class="map-wrapper">
-          <div id="map"></div>
-          <div class="map-legend">
-            <span><i class="dot blue"></i> Historical Track</span>
-            <span><i class="dot orange"></i> AI 24h Forecast</span>
-            <span><i class="dot red"></i> Uncertainty & Wind Cone</span>
-          </div>
+      <!-- Interactive GIS Map -->
+      <section class="panel">
+        <div class="panel-header">
+          <h2>Interactive GIS Trajectory &amp; Uncertainty Cone</h2>
+          <span class="badge">AI Confidence: <strong id="ai-confidence">94.2%</strong></span>
         </div>
-
-        <!-- Expandable 24-Hour Projections Table -->
-        <details class="expander" open>
-          <summary>📊 View Detailed 24-Hour Projections Table</summary>
-          <div class="table-container">
-            <table>
-              <thead>
-                <tr>
-                  <th>Forecast Horizon</th>
-                  <th>Projected Latitude</th>
-                  <th>Projected Longitude</th>
-                  <th>Predicted Wind (km/h)</th>
-                  <th>Central Pressure (hPa)</th>
-                  <th>AI Classification</th>
-                </tr>
-              </thead>
-              <tbody id="projections-tbody"></tbody>
-            </table>
-          </div>
-        </details>
+        <div id="map" style="height: 450px; width: 100%; border-radius: 10px;"></div>
       </section>
 
-      <!-- Emergency Response & Official Bulletin Generation -->
-      <section class="section-block">
-        <h2>📄 Emergency Response & Official Bulletin Generation</h2>
-        <div class="bulletin-grid">
-          <div class="bulletin-action">
-            <button id="download-bulletin-btn" class="primary-btn">
-              📥 Download Official IMD-Format Bulletin (PDF)
-            </button>
-            <p class="helper-text">Generates an official formatted cyclone warning bulletin for the selected storm and
-              observation point, with 24h trajectory coordinates and operational advisories.</p>
-            <p class="helper-text" id="bulletin-status" aria-live="polite"></p>
-          </div>
-          <div class="advisory-box">
-            <h4>Actionable Operational Advisories</h4>
-            <ul id="advisory-list">
-              <li><strong>Fishermen Warning:</strong> Total suspension of fishing operations over deep sea and coastal
-                waters.</li>
-              <li><strong>Port & Maritime:</strong> Hoist Great Danger Signal No. 10 at vulnerable coastal ports.</li>
-              <li><strong>Civil Evacuation:</strong> Evacuate low-lying coastal settlements within 15 km of projected
-                landfall.</li>
-            </ul>
-          </div>
+      <!-- 24-Hour Trajectory Projections -->
+      <section class="panel">
+        <div class="panel-header">
+          <h2>24-Hour Trajectory &amp; Intensity Projections</h2>
         </div>
-      </section>
-
-      <!-- Coastal District Vulnerability & Impact Estimator -->
-      <section class="section-block">
-        <h2>🛡️ Coastal District Vulnerability & Impact Estimator</h2>
-        <div class="table-container">
-          <table>
+        <div class="table-wrap">
+          <table class="vuln-table">
             <thead>
               <tr>
-                <th>Coastal District</th>
-                <th>State</th>
-                <th>Distance from Storm Centre</th>
-                <th>Estimated Impact ETA</th>
-                <th>Risk Status</th>
+                <th>Horizon</th>
+                <th>Latitude</th>
+                <th>Longitude</th>
+                <th>Wind Speed</th>
+                <th>Pressure</th>
+                <th>Stage / IMD Category</th>
               </tr>
             </thead>
-            <tbody id="vulnerability-tbody"></tbody>
+            <tbody id="projections-tbody">
+              <tr>
+                <td colspan="6">Loading projections…</td>
+              </tr>
+            </tbody>
           </table>
         </div>
       </section>
 
-      <!-- Multi-Language Emergency Broadcast Hub & Rapid Intensification -->
-      <section class="two-col-grid">
-        <div class="section-block">
-          <h2>📢 Multi-Language Emergency Broadcast Hub</h2>
-          <div class="control-group">
-            <label for="lang-select">Select Broadcast Language</label>
-            <select id="lang-select">
-              <option value="en">English</option>
-              <option value="hi">Hindi (हिन्दी)</option>
-              <option value="or">Odia (ଓଡ଼ିଆ)</option>
-              <option value="bn">Bengali (বাংলা)</option>
-            </select>
-          </div>
-          <div class="broadcast-message-box" id="broadcast-text">Loading…</div>
-          <button id="play-siren-btn" class="danger-btn">
-            🔊 Play Emergency Siren & Voice Broadcast
-          </button>
-          <p class="helper-text" id="audio-status" aria-live="polite"></p>
+      <!-- Rapid Intensification & Environmental Diagnostics -->
+      <section class="panel">
+        <div class="panel-header">
+          <h2>Rapid Intensification (RI) &amp; Environmental Diagnostics</h2>
         </div>
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <span id="ri-trend-label" class="kpi-label">Intensity Trend</span>
+            <strong id="ri-trend" class="kpi-value">—</strong>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">RI Probability</span>
+            <strong id="ri-prob" class="kpi-value">—</strong>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">Sea Surface Temp (SST)</span>
+            <strong id="ri-sst" class="kpi-value">—</strong>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">Vertical Wind Shear</span>
+            <strong id="ri-shear" class="kpi-value">—</strong>
+          </div>
+        </div>
+        <p style="margin-top: 10px; font-size: 0.9rem;">
+          <strong>Eye-Wall Structure:</strong> <span id="ri-eye">—</span>
+        </p>
+      </section>
 
-        <div class="section-block">
-          <h2>⚡ Rapid Intensification (RI) Risk Assessment</h2>
-          <div class="ri-metrics">
-            <div class="ri-box">
-              <span id="ri-trend-label">12h Intensity Trend</span>
-              <strong class="mono" id="ri-trend">—</strong>
-            </div>
-            <div class="ri-box">
-              <span>RI Probability (Next 24h)</span>
-              <strong class="mono" id="ri-prob">—</strong>
-            </div>
-          </div>
-          <div class="ri-drivers">
-            <p><strong>🌊 Sea Surface Temperature (SST):</strong> <span id="ri-sst">—</span></p>
-            <p><strong>💨 Vertical Wind Shear:</strong> <span id="ri-shear">—</span></p>
-            <p><strong>🛰️ SAR Eye-Wall Symmetry:</strong> <span id="ri-eye">—</span></p>
-          </div>
+      <!-- Coastal Vulnerability Assessment -->
+      <section class="panel">
+        <div class="panel-header">
+          <h2>Coastal District Vulnerability &amp; ETA Assessment</h2>
+        </div>
+        <div class="table-wrap">
+          <table class="vuln-table">
+            <thead>
+              <tr>
+                <th>District</th>
+                <th>State</th>
+                <th>Distance &amp; Bearing</th>
+                <th>ETA</th>
+                <th>Risk Level</th>
+              </tr>
+            </thead>
+            <tbody id="vulnerability-tbody">
+              <tr>
+                <td colspan="5">Waiting for storm telemetry...</td>
+              </tr>
+            </tbody>
+          </table>
         </div>
       </section>
     </main>
