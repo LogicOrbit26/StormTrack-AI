@@ -56,6 +56,14 @@ from fpdf import FPDF
 from fpdf.enums import XPos, YPos
 from fpdf.fonts import FontFace
 from PIL import Image, ImageStat, UnidentifiedImageError
+import sys
+from pathlib import Path
+
+ROOT_DIR = Path(__file__).resolve().parents[1]
+if str(ROOT_DIR) not in sys.path:
+    sys.path.append(str(ROOT_DIR))
+
+from ml_engine.forecasting.track_predictor import trajectory_model
 
 try:  # gTTS is imported lazily so the rest of the API still works without it
     from gtts import gTTS
@@ -322,15 +330,17 @@ def _build_storms() -> dict[str, dict[str, Any]]:
     storms: dict[str, dict[str, Any]] = {}
     for name, d in STORM_DEFS.items():
         rng = random.Random(zlib.crc32(name.encode()))  # deterministic per storm
-        pts = d["points"]
-        first_fc = len(pts) - FORECAST_STEPS
-        last_obs_hour = pts[first_fc - 1][0]
+        observed_pts = d["points"][:-FORECAST_STEPS]
+        predicted_pts = trajectory_model.predict_next_24h(observed_pts)
+        pts = observed_pts + predicted_pts
+
+        first_fc = len(observed_pts)
+        last_obs_hour = observed_pts[-1][0]
         trajectory = []
         for i, (hour, lat, lon, wind, pres, stage) in enumerate(pts):
             is_fc = i >= first_fc
             lead = hour - last_obs_hour if is_fc else 0
             sst, shear = _environment(rng, lat, stage)
-            # Position uncertainty: ~15 km for analyses; cone grows with lead time.
             unc = 40_000 + 4_000 * lead if is_fc else 15_000 + rng.randint(-3000, 3000)
             trajectory.append({
                 "step_index": i,
@@ -354,6 +364,7 @@ def _build_storms() -> dict[str, dict[str, Any]]:
             "year": d["year"],
             "summary": d["summary"],
             "landfall": d["landfall"],
+            "forecast_model": trajectory_model.model_name,
             "peak_wind_kmh": max(p["wind_speed_kmh"] for p in trajectory),
             "min_pressure_hpa": min(p["pressure_hpa"] for p in trajectory),
             "forecast_start_index": first_fc,
